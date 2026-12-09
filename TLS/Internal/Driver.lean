@@ -129,6 +129,18 @@ structure ShutdownProbe where
   /-- Run when the watchdog is done, after any abort it made. -/
   finished : BaseIO Unit := pure ()
 
+/-- Test hooks for the handshake in `Session.openSession`, so a test can order the
+handshake's expiry against its completion, a transport failure or a concurrent close. The
+defaults are the production behaviour. Only tests should pass anything else. -/
+structure HandshakeProbe where
+  /-- Wait for the handshake's reply within the given milliseconds and cancellation context.
+  When it throws, the session is aborted with that error unless its handshake has already
+  ended, and the reply then holds whichever outcome came first. -/
+  wait : Reply Unit → UInt32 → Option Std.CancellationContext → Async Unit :=
+    fun reply ms cancel => awaitDeadline reply ms .handshake cancel
+  /-- Run after `wait` and any abort it caused, before the handshake's result is read. -/
+  settled : Async Unit := pure ()
+
 /-- Each run has exclusive access to the engine until it parks. Only bounded mailboxes
 are shared with application tasks and transport continuations. -/
 structure Session (α : Type) where
@@ -154,16 +166,18 @@ private def Session.change (s : Session α) (f : Shared → BaseIO Shared) : Bas
       let next ← f st
       set { next with revision := st.revision + 1 }
 
-/-- Abort the session unless it has already ended or `guard` rejects its state. Checking
-`guard` under the same lock as the abort makes the two one decision. -/
-private def Session.abort (s : Session α) (error : IO.Error) (owner : Bool := false)
-    (guard : Shared → Bool := fun _ => true) : IO Unit := do
+/-- Commit `error` as the session's result unless it has already ended or `guard` rejects
+its state, and return the rest of the abort: closing the transport and failing pending
+operations. Checking `guard` under the same lock as the commit makes the two one decision. -/
+private def Session.commitAbort (s : Session α) (error : IO.Error) (owner : Bool := false)
+    (guard : Shared → Bool := fun _ => true) : BaseIO (IO Unit) := do
   let decision ← s.shared.atomically do
     let st ← get
     if st.terminal.isSome || !guard st then return none
     set ({ revision := st.revision + 1, terminal := some error, handshake := none } : Shared)
     return some st
-  if let some st := decision then
+  return match decision with
+  | some st => do
     try
       s.ops.close s.transport
     finally
@@ -172,8 +186,12 @@ private def Session.abort (s : Session α) (error : IO.Error) (owner : Bool := f
       if let some reply := st.shutdown then reply.resolve (.error error)
       if let some reader := st.reader then reader.fail error
       for request in st.writes do request.reply.resolve (.error error)
-  else if owner then
-    Engine.dispose s.engine
+  | none => if owner then Engine.dispose s.engine else pure ()
+
+/-- Abort the session unless it has already ended or `guard` rejects its state. -/
+private def Session.abort (s : Session α) (error : IO.Error) (owner : Bool := false)
+    (guard : Shared → Bool := fun _ => true) : IO Unit := do
+  (← s.commitAbort error owner guard)
 
 private def Session.publishRead (s : Session α) (data : Option ByteArray) : BaseIO Unit :=
   s.change fun st => do
@@ -387,11 +405,17 @@ private def Session.kick (s : Session α) : Async Unit := do
 /-- Start a session over `transport` and wait for the handshake within the configured
 deadline, which starts after the native session is created. `initialCiphertext`, at most
 65536 bytes, is processed before anything read from the transport. On any failure it
-closes the transport, ignoring errors from `close`. `probe` is a test seam for shutdown;
-leave it at its default. -/
+closes the transport, ignoring errors from `close`.
+
+The handshake has one result, settled under the session lock by whichever comes first:
+completion, a failure, expiry or cancellation of the deadline, or `Session.close`. A later
+outcome does not replace it. `attach` receives the session before any I/O, so its owner can
+close it during the handshake; if `attach` throws, the session is aborted with that error.
+`probe` and `handshakeProbe` are test seams; leave them at their defaults. -/
 def Session.openSession [ops : Transport α] (transport : α) (config : ClientConfig)
     (initialCiphertext : ByteArray) (cancel : Option Std.CancellationContext)
-    (probe : ShutdownProbe := {}) : Async (Session α) := do
+    (probe : ShutdownProbe := {}) (attach : Session α → IO Unit := fun _ => pure ())
+    (handshakeProbe : HandshakeProbe := {}) : Async (Session α) := do
   let (s, reply) ← try
     validateTimeout config.handshakeTimeoutMs .handshake
     validateTimeout config.shutdownTimeoutMs .shutdown
@@ -408,8 +432,15 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
     closeQuietly (ops.close transport)
     throw error
   try
+    attach s
     s.kick
-    awaitDeadline reply config.handshakeTimeoutMs .handshake cancel
+    -- Expiry and cancellation abort only while the handshake is pending, which
+    -- `finishHandshake` and every abort end under the same lock. So the reply holds the
+    -- first outcome, whichever branch of the wait noticed it.
+    try handshakeProbe.wait reply config.handshakeTimeoutMs cancel
+    catch error => closeQuietly (s.abort error (guard := (·.handshake.isSome)))
+    handshakeProbe.settled
+    awaitReply reply
     return s
   catch error =>
     closeQuietly (s.abort error)
@@ -524,7 +555,12 @@ def Session.shutdown (s : Session α) : Async Unit := do
   s.kick
   awaitReply reply
 
+/-- Commit `TLS.Error.closed` as the session's result, unless it has already ended, and
+return the rest of `close` to run outside any lock the caller holds. The commit takes only
+the session's lock. -/
+def Session.beginClose (s : Session α) : BaseIO (IO Unit) := s.commitAbort closedError
+
 /-- Abort the session: close the transport and fail pending operations. Idempotent. -/
-def Session.close (s : Session α) : IO Unit := s.abort closedError
+def Session.close (s : Session α) : IO Unit := do (← s.beginClose)
 
 end TLS.Internal

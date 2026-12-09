@@ -7,7 +7,8 @@ open Std.Async
 
 private inductive Phase where
   | plain (active : Nat)
-  | upgrading
+  /-- `session` is the handshake's session once it exists, so `close` can settle it. -/
+  | upgrading (session : Option (Internal.Session TCP.Socket.Client))
   | secure (socket : Socket)
   | closed
 
@@ -58,33 +59,33 @@ def sendAll (s : Connection) (data : Array ByteArray) : Async Unit :=
 /-- Send one plaintext buffer. Equivalent to `sendAll #[data]`. -/
 def send (s : Connection) (data : ByteArray) : Async Unit := s.sendAll #[data]
 
-/-- Upgrade once plaintext operations have quiesced. On an active plaintext operation, or
-after an upgrade, the attempt raises `TLS.Error.invalidState` before ownership changes. If
-the connection is closed before or during the upgrade, it raises `TLS.Error.closed`, unless
-the handshake had already failed with another `TLS.Error`. -/
-def upgrade (s : Connection) (config : ClientConfig)
-    (initialCiphertext : ByteArray := ByteArray.empty)
-    (cancel : Option Std.CancellationContext := none) : Async Socket := do
+/-- The upgrade behind `Connection.upgrade`, with a test seam for its handshake. -/
+private def upgradeWith (s : Connection) (config : ClientConfig) (initialCiphertext : ByteArray)
+    (cancel : Option Std.CancellationContext) (probe : Internal.HandshakeProbe) :
+    Async Socket := do
   let beginUpgrade : IO Unit := s.atomic do
     match ← get with
-    | .plain 0 => set Phase.upgrading
+    | .plain 0 => set (Phase.upgrading none)
     | .plain _ => throw (Error.invalidState "upgrade requires quiescent plaintext I/O").toIOError
     | .closed => throw Error.closed.toIOError
     | _ => throw (Error.invalidState "connection cannot be upgraded in its current phase").toIOError
   beginUpgrade
-  let socket ← try
-    Socket.upgrade s.tcp config initialCiphertext cancel
+  -- Publish the session before its first I/O, so a concurrent `close` settles its handshake
+  -- directly. A close that came first has only closed the socket, so report it here.
+  let attach (session : Internal.Session TCP.Socket.Client) : IO Unit := s.atomic do
+    match ← get with
+    | .upgrading _ => set (Phase.upgrading (some session))
+    | _ => throw Error.closed.toIOError
+  let session ← try
+    Internal.Session.openSession s.tcp config initialCiphertext cancel (attach := attach)
+      (handshakeProbe := probe)
   catch error =>
-    let markClosed : IO Bool := s.atomic do
-      let closed := (← get) matches .closed
-      set Phase.closed
-      return closed
-    -- A concurrent `close` interrupts the handshake with a transport error, so report the
-    -- close instead. Keep a TLS failure, such as a rejected certificate, that came first.
-    if (← markClosed) && (Error.ofIOError? error).isNone then throw Error.closed.toIOError
+    let markClosed : IO Unit := s.atomic (set Phase.closed)
+    markClosed
     throw error
+  let socket := session.toStream
   let commit : IO Bool := s.atomic do
-    if let .upgrading ← get then
+    if let .upgrading _ ← get then
       set (Phase.secure socket)
       return true
     return false
@@ -94,16 +95,40 @@ def upgrade (s : Connection) (config : ClientConfig)
     throw Error.closed.toIOError
   return socket
 
-/-- Close the current plaintext or TLS connection, interrupting pending I/O. -/
+/-- Upgrade once plaintext operations have quiesced. On an active plaintext operation, or
+after an upgrade, the attempt raises `TLS.Error.invalidState` before ownership changes, and
+on a closed connection it raises `TLS.Error.closed`.
+
+During the handshake, the first of its completion, its failure, the expiry or cancellation
+of its deadline, and a `close` decides the result. So a `close` that comes first raises
+`TLS.Error.closed`, and a failure or expiry that comes first is raised even if `close`
+follows before `upgrade` returns. A `close` after the handshake succeeds but before
+`upgrade` returns also raises `TLS.Error.closed`, because the socket is then closed. -/
+def upgrade (s : Connection) (config : ClientConfig)
+    (initialCiphertext : ByteArray := ByteArray.empty)
+    (cancel : Option Std.CancellationContext := none) : Async Socket :=
+  s.upgradeWith config initialCiphertext cancel {}
+
+/-- Close the current plaintext or TLS connection, interrupting pending I/O. A close during
+`upgrade` settles its handshake, unless the handshake has already ended. -/
 def close (s : Connection) : IO Unit := do
-  let phase ← s.atomic do
+  -- Settle a pending handshake in the step that publishes the close, so another `close`
+  -- cannot return while the handshake could still end another way.
+  let finish ← s.atomic do
     let st ← get
     set Phase.closed
-    return st
-  match phase with
-  | .closed => pure ()
-  | .secure socket => socket.close
-  | .plain _ | .upgrading => s.tcp.close
+    match st with
+    | .closed => return pure ()
+    | .secure socket => return socket.close
+    | .upgrading (some session) => session.beginClose
+    | .plain _ | .upgrading none => return s.tcp.close
+  finish
 
 end Connection
+
+/-- `Connection.upgrade` with a test seam for its handshake. Only tests should call this. -/
+def Internal.upgradeConnection (s : Connection) (config : ClientConfig)
+    (probe : Internal.HandshakeProbe) : Async Socket :=
+  s.upgradeWith config ByteArray.empty none probe
+
 end TLS

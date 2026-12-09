@@ -267,25 +267,25 @@ private def Expiry.probe (e : Expiry) : TLS.Internal.ShutdownProbe where
   joined := e.joined.resolve ()
   finished := e.finished.resolve ()
 
-/-- Wait for `checkpoint`, which the test reaches while every one of `shutdowns` is still
-held. If a shutdown ends first, it will never reach the checkpoint, so fail at once with
-its outcome rather than hang. A checkpoint already reached takes priority, so a shutdown
-that ends just after it is reported by the test's next step instead. -/
+/-- Wait for `checkpoint`, which the test reaches while every one of `tasks` is still held.
+If a task ends first, it will never reach the checkpoint, so fail at once with its outcome
+rather than hang. A checkpoint already reached takes priority, so a task that ends just
+after it is reported by the test's next step instead. -/
 private def reach (checkpoint : IO.Promise Unit) (name : String)
-    (shutdowns : List (String × AsyncTask Unit)) : Async Unit := do
+    (tasks : List (String × AsyncTask Unit)) : Async Unit := do
   let outcome : IO.Promise (Option (String × Except IO.Error Unit)) ← IO.Promise.new
-  -- `result?`, not `await`: once a shutdown ends, the checkpoint may be dropped unresolved.
+  -- `result?`, not `await`: once a task ends, the checkpoint may be dropped unresolved.
   BaseIO.chainTask checkpoint.result? fun reached =>
     if reached.isSome then outcome.resolve none else pure ()
-  for (label, task) in shutdowns do
+  for (label, task) in tasks do
     BaseIO.chainTask task fun result => outcome.resolve (some (label, result))
-  -- The callbacks race each other, so check the checkpoint again once a shutdown wins.
+  -- The callbacks race each other, so check the checkpoint again once a task wins.
   if let some (label, result) ← await outcome then
     if ← checkpoint.isResolved then return
     let ended := match result with
       | .ok () => "succeeded"
       | .error error => s!"failed with '{error}'"
-    throw (IO.userError s!"{label} shutdown {ended} before {name}")
+    throw (IO.userError s!"{label} {ended} before {name}")
 
 /-- Two concurrent shutdowns must agree however their success and expiry are ordered. Both
 callers join one shutdown, held at the transport's half-close, before either outcome is
@@ -302,10 +302,11 @@ private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientCo
     let tls ← TLS.Internal.Session.openSession transport config ByteArray.empty none expiry.probe
     try
       let first ← async (t := AsyncTask) tls.shutdown
-      reach expiry.started "its watchdog started" [("first", first)]
-      reach transport.entered "it reached the half-close" [("first", first)]
+      reach expiry.started "its watchdog started" [("first shutdown", first)]
+      reach transport.entered "it reached the half-close" [("first shutdown", first)]
       let second ← async (t := AsyncTask) tls.shutdown
-      reach expiry.joined "the second call joined it" [("first", first), ("second", second)]
+      reach expiry.joined "the second call joined it"
+        [("first shutdown", first), ("second shutdown", second)]
       if expireFirst then
         expiry.fire.resolve ()
         await expiry.finished
@@ -332,6 +333,83 @@ private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientCo
     transport.gate.resolve (.ok ())
     expiry.fire.resolve ()
     transport.tcp.close
+
+/-- A handshake probe that holds a `Connection` upgrade's outcome for the test. Its wait
+signals `started`, with `observe` waits for the handshake to fail and signals `failed`, then
+holds until `fire` and throws a handshake timeout, whether or not the handshake has ended
+by then. Its `settled` hook, which runs after any abort the timeout made, signals `settled`
+and holds until `release`. -/
+private structure HandshakeGate where
+  started : IO.Promise Unit
+  failed : IO.Promise Unit
+  fire : IO.Promise Unit
+  settled : IO.Promise Unit
+  release : IO.Promise Unit
+
+private def HandshakeGate.new : BaseIO HandshakeGate := do
+  return ⟨← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new,
+    ← IO.Promise.new⟩
+
+private def HandshakeGate.probe (g : HandshakeGate) (observe : Bool) :
+    TLS.Internal.HandshakeProbe where
+  wait reply _ _ := do
+    g.started.resolve ()
+    if observe then
+      try TLS.Internal.awaitReply reply catch _ => g.failed.resolve ()
+    await g.fire
+    throw (TLS.Error.timeout .handshake).toIOError
+  settled := do
+    g.settled.resolve ()
+    await g.release
+
+/-- Run `action`, which must fail with an error from the transport, not a `TLS.Error`. -/
+private def expectTransportError (action : Async α) : Async Unit := do
+  let found ← try
+    let _ ← action
+    pure false
+  catch error =>
+    check (TLS.Error.ofIOError? error).isNone s!"expected a transport error, got: {error}"
+    pure true
+  check found "expected an I/O error"
+
+/-- A `Connection.upgrade` reports whichever of `close`, the handshake's expiry and a
+transport failure settles the handshake first, even when the other lands before `upgrade`
+returns. In `upgrade-close-first` the close comes before expiry and must raise `closed`. In
+`upgrade-expire-first` the expiry settles first, and a close before the result is read must
+not replace the timeout. In `upgrade-reset` the peer resets the connection, and a close
+after that must not hide the transport error. -/
+private def upgradeRace (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig)
+    (mode : String) : Async Unit := do
+  let gate ← HandshakeGate.new
+  unless mode == "upgrade-expire-first" do gate.release.resolve ()
+  let conn ← TLS.Connection.connect addr
+  try
+    let probe := gate.probe (mode == "upgrade-reset")
+    let upgrade ← async (t := AsyncTask) do
+      discard <| TLS.Internal.upgradeConnection conn config probe
+    let tasks := [("upgrade", upgrade)]
+    reach gate.started "its handshake wait started" tasks
+    match mode with
+    | "upgrade-close-first" =>
+      conn.close
+      gate.fire.resolve ()
+      expectError (await upgrade) (· == .closed)
+    | "upgrade-expire-first" =>
+      gate.fire.resolve ()
+      reach gate.settled "the expiry settled the handshake" tasks
+      conn.close
+      gate.release.resolve ()
+      expectError (await upgrade) (· == .timeout .handshake)
+    | _ =>
+      reach gate.failed "the peer's reset failed the handshake" tasks
+      conn.close
+      gate.fire.resolve ()
+      expectTransportError (await upgrade)
+  finally
+    -- Release anything a failed check left waiting.
+    gate.fire.resolve ()
+    gate.release.resolve ()
+    conn.close
 
 -- Every error round-trips through `IO.Error`, including text fields that contain the tag
 -- marker, separators or newlines, and survives rewrapping as `IO.userError (toString e)`.
@@ -374,6 +452,8 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
   | "managed" => managed addr config
   | "cancel" => handshakeCancellation addr config
   | "close-upgrade" => closeDuringUpgrade addr config
+  | "upgrade-close-first" | "upgrade-expire-first" | "upgrade-reset" =>
+    upgradeRace addr config mode
   | "abort-write" => abortWrite addr config
   | "shutdown-shared" => sharedShutdown addr config false
   | "shutdown-shared-timeout" => sharedShutdown addr config true

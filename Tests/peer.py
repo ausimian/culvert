@@ -6,6 +6,7 @@ import concurrent.futures
 import os
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import time
@@ -101,9 +102,16 @@ def serve(listener, ctx, mode, names):
     raw, _ = listener.accept()
     with raw:
         raw.settimeout(8)
-        if mode in {"timeout", "cancel", "close-upgrade"}:
+        if mode in {"timeout", "cancel", "close-upgrade", "upgrade-close-first",
+                    "upgrade-expire-first"}:
             while raw.recv(16384):
                 pass
+            return
+        if mode == "upgrade-reset":
+            # Read the whole ClientHello, then reset the connection rather than close it.
+            header = read_exactly(raw, 5)
+            read_exactly(raw, int.from_bytes(header[3:5], "big"))
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             return
         if mode == "handshake-eof":
             # Read the whole ClientHello record so the close sends FIN, not RST.
@@ -211,7 +219,8 @@ CASES = [
     "echo", "ip", "dns", "tls12", "fragment", "duplex", "selector",
     "selector-busy", "starttls", "managed", "denied", "upgrade-fail", "prefix",
     "wrong-host", "untrusted", "expired", "handshake-eof", "truncated", "timeout",
-    "cancel", "close-upgrade", "abort", "abort-write", "final-data", "shutdown-timeout",
+    "cancel", "close-upgrade", "upgrade-close-first", "upgrade-expire-first", "upgrade-reset",
+    "abort", "abort-write", "final-data", "shutdown-timeout",
     "shutdown-shared", "shutdown-shared-timeout",
 ]
 
