@@ -50,19 +50,32 @@ def run_engine(directory):
     prefix = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
     lean_lib = prefix / "lib" / "lean"
     native = directory / "engine-test"
-    flags = []
-    for kind in ("CFLAGS", "LIBS"):
+    def flags_for(kind, *options):
         override = os.environ.get(f"TLS_STREAM_OPENSSL_{kind}")
-        flags += override.splitlines() if override is not None else shlex.split(
-            subprocess.check_output(["pkg-config", f"--{kind.lower()}", "openssl >= 3.5"],
-                                    text=True)
-        )
-    sanitizer = ["-fsanitize=address,undefined"] if os.environ.get("TLS_TEST_SANITIZE") else []
+        if override is not None:
+            return override.splitlines()
+        return shlex.split(subprocess.check_output(
+            ["pkg-config", f"--{kind.lower()}", *options, "openssl >= 3.5"], text=True
+        ))
+
+    flags = flags_for("CFLAGS")
+    if sys.platform.startswith("linux"):
+        libraries = flags_for("LIBS", "--static")
+        if "TLS_STREAM_OPENSSL_LIBS" not in os.environ:
+            libdir = Path(subprocess.check_output(
+                ["pkg-config", "--variable=libdir", "openssl >= 3.5"], text=True
+            ).strip())
+            archives = {"-lssl": libdir / "libssl.a", "-lcrypto": libdir / "libcrypto.a"}
+            libraries = [archives.get(lib, lib) for lib in libraries]
+        flags += [*libraries, "-Wl,--exclude-libs,ALL"]
+    else:
+        flags += flags_for("LIBS")
+    sanitizer = ["-g", "-fsanitize=address,undefined"] if os.environ.get("TLS_TEST_SANITIZE") else []
     subprocess.run(
         [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
          *sanitizer, f"-I{prefix / 'include'}", repo / "Tests/engine.c",
-         repo / "native/tls_shim.c", f"-L{lean_lib}", f"-Wl,-rpath,{lean_lib}", "-lleanshared",
-         *flags, "-o", native],
+         repo / "native/tls_shim.c", *flags,
+         f"-L{lean_lib}", f"-Wl,-rpath,{lean_lib}", "-lleanshared", "-o", native],
         check=True,
     )
     subprocess.run([native, directory / "ca.pem", directory / "server.pem",

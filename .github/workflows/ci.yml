@@ -22,7 +22,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           apt-get update
-          apt-get install -y build-essential ca-certificates curl git libssl-dev openssl pkg-config python3 zstd
+          apt-get install -y build-essential ca-certificates curl git libssl-dev libzstd-dev openssl pkg-config python3 zlib1g-dev zstd
       - uses: actions/checkout@v5
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
