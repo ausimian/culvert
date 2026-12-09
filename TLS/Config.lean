@@ -31,7 +31,8 @@ structure ClientConfig where
   including its trust store, is set up. On expiry the transport is closed. -/
   handshakeTimeoutMs : UInt32 := 10000
   /-- The deadline in milliseconds for `Stream.shutdown` to exchange close_notify
-  alerts. On expiry the stream is aborted and its transport closed. -/
+  alerts. It starts at the first call; concurrent calls share it, so they can wait less.
+  On expiry the stream is aborted and its transport closed. -/
   shutdownTimeoutMs : UInt32 := 5000
   deriving Repr
 

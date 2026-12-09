@@ -139,10 +139,13 @@ private def Session.change (s : Session α) (f : Shared → BaseIO Shared) : Bas
       let next ← f st
       set { next with revision := st.revision + 1 }
 
-private def Session.abort (s : Session α) (error : IO.Error) (owner : Bool := false) : IO Unit := do
+/-- Abort the session unless it has already ended or `guard` rejects its state. Checking
+`guard` under the same lock as the abort makes the two one decision. -/
+private def Session.abort (s : Session α) (error : IO.Error) (owner : Bool := false)
+    (guard : Shared → Bool := fun _ => true) : IO Unit := do
   let decision ← s.shared.atomically do
     let st ← get
-    if st.terminal.isSome then return none
+    if st.terminal.isSome || !guard st then return none
     set ({ revision := st.revision + 1, terminal := some error, handshake := none } : Shared)
     return some st
   if let some st := decision then
@@ -461,25 +464,34 @@ def Session.recvSelector (s : Session α) (size : UInt64) : Selector (Option Byt
   unregisterFn := s.unregister
 
 /-- Send close_notify, wait for the peer's, then shut down the transport's write side
-within the shutdown deadline. Concurrent calls wait on the same shutdown, each under its
-own deadline, and calls after it completes return at once. Failure or timeout aborts the
-session. -/
+within the shutdown deadline. Concurrent calls join the same shutdown and its deadline,
+which starts at the first call, and calls after it completes return at once. Every caller
+sees the same result: timeout or failure aborts the session, and once shutdown has
+succeeded its deadline can no longer abort it. -/
 def Session.shutdown (s : Session α) : Async Unit := do
   let pending ← s.shared.atomically (m := IO) do
     let st ← get
     if let some error := st.terminal then throw error
     if st.writeClosed then return none
-    if let some reply := st.shutdown then return some reply
+    if let some reply := st.shutdown then return some (reply, false)
     let reply ← IO.Promise.new
     set { st with shutdown := some reply, revision := st.revision + 1 }
-    return some reply
-  if let some reply := pending then
-    try
-      s.kick
-      awaitDeadline reply s.shutdownTimeout "shutdown"
+    return some (reply, true)
+  let some (reply, first) := pending | return
+  if first then
+    -- One deadline per shutdown. Timeout aborts only while the shutdown is pending, which
+    -- `finishShutdown` ends under the same lock, so success and timeout cannot both win.
+    let expire (error : IO.Error) : IO Unit :=
+      closeQuietly (s.abort error (guard := (·.shutdown.isSome)))
+    let watchdog : Async Unit := do
+      try awaitDeadline reply s.shutdownTimeout "shutdown"
+      catch error => expire error
+    try fork watchdog
     catch error =>
-      closeQuietly (s.abort error)
+      expire error
       throw error
+  s.kick
+  awaitReply reply
 
 /-- Abort the session: close the transport and fail pending operations. Idempotent. -/
 def Session.close (s : Session α) : IO Unit := s.abort closedError

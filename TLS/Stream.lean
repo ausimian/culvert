@@ -38,7 +38,8 @@ bytes available to the next receive. -/
 def recvSelector (stream : Stream α) (size : UInt64) : Selector (Option ByteArray) :=
   stream.session.recvSelector size
 
-/-- Exchange TLS close_notify alerts and shut down the transport's write side. -/
+/-- Exchange TLS close_notify alerts and shut down the transport's write side. Concurrent
+calls share one shutdown, its deadline and its result. -/
 def shutdown (stream : Stream α) : Async Unit := stream.session.shutdown
 
 /-- Abort outstanding operations and close the underlying transport. Idempotent. -/
