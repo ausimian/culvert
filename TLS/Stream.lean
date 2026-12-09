@@ -32,8 +32,9 @@ zero size or a second outstanding receive/selection raises an I/O error. -/
 def recv? (stream : Stream α) (size : UInt64) : Async (Option ByteArray) :=
   stream.session.recv size
 
-/-- Select on decrypted input. Construct a selector for each concurrent selection.
-Losing a selection leaves any decrypted bytes available to the next receive. -/
+/-- Select on decrypted input. A selection that would be a second outstanding receive
+raises an I/O error without disturbing the first. Losing a selection leaves any decrypted
+bytes available to the next receive. -/
 def recvSelector (stream : Stream α) (size : UInt64) : Selector (Option ByteArray) :=
   stream.session.recvSelector size
 

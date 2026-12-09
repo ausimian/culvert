@@ -14,12 +14,12 @@ private def badSize : IO.Error := .userError "TLS receive size must be positive"
 
 private inductive Receiver where
   | direct (size : Nat) (reply : Reply (Option ByteArray))
-  | select (size : Nat) (id : Nat) (waiter : Waiter (Option ByteArray))
+  | select (size : Nat) (waiter : Waiter (Option ByteArray))
 
 private def Receiver.fail (r : Receiver) (error : IO.Error) : BaseIO Unit :=
   match r with
   | .direct _ reply => reply.resolve (.error error)
-  | .select _ _ waiter => waiter.race (pure ()) fun reply => reply.resolve (.error error)
+  | .select _ waiter => waiter.race (pure ()) fun reply => reply.resolve (.error error)
 
 private structure WriteRequest where
   data : Array ByteArray
@@ -56,7 +56,7 @@ private def Shared.deliver (s : Shared) : BaseIO Shared := do
     | (some data, next) =>
       reply.resolve (.ok data)
       return { next with reader := none }
-  | some (.select size _ waiter) =>
+  | some (.select size waiter) =>
     if ← waiter.checkFinished then
       return { s with reader := none }
     if s.plain.isEmpty && !s.readEof then
@@ -430,46 +430,35 @@ private def Session.poll (s : Session α) (size : UInt64) : Async (Option (Optio
   return value
 
 private def Session.register (s : Session α) (size : UInt64)
-    (id : Nat) (waiter : Waiter (Option ByteArray)) : Async Unit := do
+    (waiter : Waiter (Option ByteArray)) : Async Unit := do
   if size == 0 then throw badSize
   s.shared.atomically (m := IO) do
     let st ← get
     if let some error := st.terminal then throw error
     if ← waiter.checkFinished then return
     if st.reader.isSome then throw readBusy
-    let st ← { st with reader := some (.select size.toNat id waiter) }.deliver
+    let st ← { st with reader := some (.select size.toNat waiter) }.deliver
     set { st with revision := st.revision + 1 }
   s.kick
 
-private def Session.unregister (s : Session α) (id : Nat) : Async Unit := do
+-- Cleanup must not remove another selection's receiver. Selectable.one finishes a
+-- selection's waiter before its cleanup, even when registration throws busy. It can
+-- skip that only if the waiter's promise is dropped, which cannot happen while the
+-- reader holds the waiter. So a receiver with an unfinished waiter is still live.
+private def Session.unregister (s : Session α) : Async Unit := do
   let clear : BaseIO Unit := s.shared.atomically do
     let st ← get
-    if let some (.select _ current _) := st.reader then
-      if current == id then
+    if let some (.select _ waiter) := st.reader then
+      if ← waiter.checkFinished then
         set { st with reader := none, revision := st.revision + 1 }
   return ← clear
 
-/-- The next receive selector identity, so cleanup only clears its own receiver. -/
-initialize selectorIds : IO.Ref Nat ← IO.mkRef 0
-
--- Std's pure Selector constructor has a parameterless cleanup callback. Give each
--- constructed selector an identity, so cleanup cannot remove a different receiver.
-@[noinline] private unsafe def mkRecvSelector (s : Session α) (size : UInt64) :
-    Selector (Option ByteArray) := unsafeBaseIO do
-  let id ← selectorIds.modifyGet fun n => (n, n + 1)
-  return {
-    tryFn := s.poll size
-    registerFn := s.register size id
-    unregisterFn := s.unregister id
-  }
-
-private instance : Nonempty (Selector (Option ByteArray)) :=
-  ⟨⟨pure none, fun _ => pure (), pure ()⟩⟩
-
 /-- A selector for up to `size` plaintext bytes. Its cleanup clears the session's reader
-only if that reader was registered under this selector's identity. -/
-@[implemented_by mkRecvSelector]
-opaque Session.recvSelector (s : Session α) (size : UInt64) : Selector (Option ByteArray)
+only once that reader's selection has finished, so selectors need no identity. -/
+def Session.recvSelector (s : Session α) (size : UInt64) : Selector (Option ByteArray) where
+  tryFn := s.poll size
+  registerFn := s.register size
+  unregisterFn := s.unregister
 
 /-- Send close_notify, wait for the peer's, then shut down the transport's write side
 within the shutdown deadline. Concurrent calls wait on the same shutdown, each under its
