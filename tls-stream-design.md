@@ -74,7 +74,7 @@ lean_lib TLS
 
 This declares only the Lean portion; it deliberately does not pretend to build the C shim. Use a programmable Lake configuration to compile the shim against Lean's headers and OpenSSL, attach the native object/library to the Lean library's linking configuration, and propagate its OpenSSL link requirements to downstream consumers. See the Lake manual's target and native-link configuration and the Lean FFI examples. Test native executable linking and interactive evaluation/imports; consider `precompileModules` where appropriate.
 
-Use OpenSSL 3.x (recommend targeting the 3.5 LTS family initially) and discover compiler/link flags via `pkg-config` or an explicit configuration override. Avoid assuming that `-lssl -lcrypto` alone is sufficient on every installation. Document system development dependencies and support Linux and macOS first. OpenSSL must receive security updates; do not vendor an unmaintained binary.
+Require OpenSSL 3.5 or later, recommend the 3.5 LTS family, and test both 3.5 and 4.x in CI. Discover compiler/link flags via `pkg-config` or an explicit configuration override. Avoid assuming that `-lssl -lcrypto` alone is sufficient on every installation. Document system development dependencies and support Linux and macOS first. OpenSSL must receive security updates; do not vendor an unmaintained binary.
 
 The `lean-toolchain` file specifies an exact supported Lean toolchain (e.g. a release tag once chosen); `lake-manifest.json` records resolved dependencies. Use `lake build` to build, `lake exe <target>` to run a configured executable, and `lake update` to resolve changed dependencies. Begin with a git repository; Reservoir publication is optional.
 

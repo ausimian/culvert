@@ -4,9 +4,9 @@ An independent Lean 4 library for asynchronous TLS clients and STARTTLS. It uses
 
 ## Build
 
-The project pins Lean **4.37.0-rc2**, which provides explicit TCP socket close. Install [elan](https://github.com/leanprover/elan), a C compiler, `pkg-config`, and OpenSSL **3.5 or later** with development headers. Use the OpenSSL 3.5 LTS series for new deployments.
+The project pins Lean **4.37.0-rc2**, which provides explicit TCP socket close. Install [elan](https://github.com/leanprover/elan), a C compiler, `pkg-config`, and OpenSSL **3.5 or later** with development headers. CI tests the OpenSSL 3.5 LTS series and OpenSSL 4.x. Use the 3.5 LTS series for new deployments.
 
-On Debian 13, install `build-essential pkg-config libssl-dev libzstd-dev zlib1g-dev ca-certificates`. On macOS, install the Homebrew packages and build the library.
+On Debian 13, install `build-essential pkg-config libssl-dev libzstd-dev zlib1g-dev ca-certificates`. On macOS, install the Homebrew packages and build the library. To build against OpenSSL 4, use `openssl@4` in place of `openssl@3`.
 
 ```sh
 brew install pkgconf openssl@3
@@ -85,7 +85,7 @@ The error is an `IO.userError` whose text is the human-readable message followed
 lake test
 ```
 
-The test driver builds the library, `tls-tests`, and `engineTest`, then runs the loopback suite and the downstream test. To run selected loopback cases, name them after `--`, as in `lake test -- echo tls12`. The `engine` case runs the in-memory engine test. CI runs `TLS_STREAM_WERROR=1 TLS_TEST_SANITIZE=1 lake test`.
+The test driver builds the library, `tls-tests`, and `engineTest`, then runs the loopback suite and the downstream test. To run selected loopback cases, name them after `--`, as in `lake test -- echo tls12`. The `engine` case runs the in-memory engine test. CI runs `TLS_STREAM_WERROR=1 TLS_TEST_SANITIZE=1 lake test` on Debian trixie with its OpenSSL 3.5, and on macOS with Homebrew's `openssl@3` (3.5) and `openssl@4`. The engine test prints the OpenSSL version of its headers and library and fails if their major versions differ. CI also sets `TLS_TEST_OPENSSL_MAJOR` to the major version each job expects, so that a job cannot silently test another OpenSSL.
 
 The loopback suite generates disposable certificates. It tests TLS 1.2 and 1.3, authentication, fragmented records, full-duplex transfer, direct and upgraded sockets, selectors, deadlines, and cleanup. It also runs the `engineTest` target, which drives two OpenSSL endpoints over memory BIOs. Lake builds that native test with the library’s OpenSSL flags. Set `TLS_TEST_SANITIZE=1` to build it with AddressSanitizer and UndefinedBehaviorSanitizer. The downstream test builds a separate Lake package and invokes the shim both during elaboration and in a native executable. It builds the shim without `TLS_STREAM_WERROR`, as a dependent would.
 
