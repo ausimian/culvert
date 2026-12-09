@@ -4,9 +4,24 @@
 #include <assert.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <stdio.h>
 #include <string.h>
 
 extern void lean_initialize_runtime_module(void);
+
+static unsigned pem_loads, system_loads;
+
+int count_pem_load(SSL_CTX *ctx, const char *file, const char *directory)
+{
+    ++pem_loads;
+    return SSL_CTX_load_verify_locations(ctx, file, directory);
+}
+
+int count_system_load(SSL_CTX *ctx)
+{
+    ++system_loads;
+    return SSL_CTX_set_default_verify_paths(ctx);
+}
 
 static lean_object *take(lean_object *result)
 {
@@ -67,13 +82,24 @@ static void server_to_client(lean_object *client, BIO *network)
     }
 }
 
-static void handshake(lean_object *client, SSL *server, BIO *network)
+static int handshake(lean_object *client, SSL *server, BIO *network)
 {
     int client_done = 0, server_done = 0;
     for (unsigned i = 0; i < 32 && !(client_done && server_done); ++i) {
         if (!client_done) {
             ERR_raise(ERR_LIB_USER, 1);
-            enum tls_status step = status(tls_stream_handshake(client));
+            lean_object *result = tls_stream_handshake(client);
+            if (lean_io_result_is_error(result)) {
+                lean_dec(result);
+                client_to_server(client, network);
+                ERR_clear_error();
+                int rc = SSL_do_handshake(server);
+                assert(rc <= 0 && SSL_get_error(server, rc) == SSL_ERROR_SSL);
+                assert(ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_TLSV1_ALERT_UNKNOWN_CA);
+                ERR_clear_error();
+                return 0;
+            }
+            enum tls_status step = status(result);
             assert(ERR_peek_error() == 0);
             assert(step == TLS_DONE || step == TLS_WANT_READ);
             client_done = step == TLS_DONE;
@@ -88,6 +114,7 @@ static void handshake(lean_object *client, SSL *server, BIO *network)
         server_to_client(client, network);
     }
     assert(client_done && server_done);
+    return 1;
 }
 
 static void round_trip(lean_object *client, SSL *server, BIO *network)
@@ -116,43 +143,68 @@ static void round_trip(lean_object *client, SSL *server, BIO *network)
     lean_dec(step);
 }
 
-int main(int argc, char **argv)
+static void exchange(lean_object *client, SSL_CTX *ctx, int trusted)
 {
-    assert(argc == 4);
-    lean_initialize_runtime_module();
-    lean_io_mark_end_initialization();
-
-    lean_object *host = lean_mk_string("localhost");
-    lean_object *ca = lean_mk_string(argv[1]);
-    lean_object *client = take(tls_stream_create(host, 0, ca));
-    lean_dec(host);
-    lean_dec(ca);
-
-    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    assert(ctx);
-    assert(SSL_CTX_use_certificate_chain_file(ctx, argv[2]) == 1);
-    assert(SSL_CTX_use_PrivateKey_file(ctx, argv[3], SSL_FILETYPE_PEM) == 1);
     SSL *server = SSL_new(ctx);
     assert(server);
-    SSL_CTX_free(ctx);
     BIO *ssl_bio = NULL, *network = NULL;
     assert(BIO_new_bio_pair(&ssl_bio, 65536, &network, 65536) == 1);
     SSL_set_bio(server, ssl_bio, ssl_bio);
     SSL_set_accept_state(server);
 
-    handshake(client, server, network);
-    round_trip(client, server, network);
-    assert(SSL_shutdown(server) == 0);
-    server_to_client(client, network);
-    assert(status(tls_stream_read(client)) == TLS_CLEAN_EOF);
-    assert(status(tls_stream_shutdown(client)) == TLS_DONE);
-    client_to_server(client, network);
-    assert(SSL_shutdown(server) == 1);
+    assert(handshake(client, server, network) == trusted);
+    if (trusted) {
+        round_trip(client, server, network);
+        assert(SSL_shutdown(server) == 0);
+        server_to_client(client, network);
+        assert(status(tls_stream_read(client)) == TLS_CLEAN_EOF);
+        assert(status(tls_stream_shutdown(client)) == TLS_DONE);
+        client_to_server(client, network);
+        assert(SSL_shutdown(server) == 1);
+    }
 
     lean_dec(take(tls_stream_dispose(client)));
     lean_dec(take(tls_stream_dispose(client)));
     lean_dec(client);
     SSL_free(server);
     BIO_free(network);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 5);
+    lean_initialize_runtime_module();
+    lean_io_mark_end_initialization();
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    assert(ctx);
+    assert(SSL_CTX_use_certificate_chain_file(ctx, argv[2]) == 1);
+    assert(SSL_CTX_use_PrivateKey_file(ctx, argv[3], SSL_FILETYPE_PEM) == 1);
+
+    lean_object *host = lean_mk_string("localhost");
+    lean_object *system = lean_mk_string("");
+    lean_object *ca = lean_mk_string(argv[1]);
+    lean_object *other_ca = lean_mk_string(argv[4]);
+    exchange(take(tls_stream_create(host, 0, ca)), ctx, 1);
+    exchange(take(tls_stream_create(host, 0, system)), ctx, 1);
+    exchange(take(tls_stream_create(host, 0, other_ca)), ctx, 0);
+    exchange(take(tls_stream_create(host, 0, ca)), ctx, 1);
+    exchange(take(tls_stream_create(host, 0, system)), ctx, 1);
+    assert(pem_loads == 2 && system_loads == 1);
+
+    assert(remove(argv[1]) == 0);
+    lean_object *missing = tls_stream_create(host, 0, ca);
+    assert(lean_io_result_is_error(missing));
+    lean_dec(missing);
+    assert(rename(argv[4], argv[1]) == 0);
+    exchange(take(tls_stream_create(host, 0, ca)), ctx, 0);
+    exchange(take(tls_stream_create(host, 0, system)), ctx, 0);
+    assert(system_loads == 2);
+
+    lean_dec(host);
+    lean_dec(system);
+    lean_dec(ca);
+    lean_dec(other_ca);
+    SSL_CTX_free(ctx);
     return 0;
 }
