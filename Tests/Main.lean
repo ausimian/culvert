@@ -193,11 +193,13 @@ private def abortWrite (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig
     transport.tcp.close
 
 /-- A transport whose write-side shutdown waits at `gate`, so a test can hold a TLS shutdown
-after close_notify has been exchanged but before it completes. -/
+after close_notify has been exchanged but before it completes. Closing it does not release
+the gate, so the shutdown can still complete after an abort. -/
 private structure GatedShutdown where
   tcp : TCP.Socket.Client
   entered : IO.Promise Unit
   gate : IO.Promise (Except IO.Error Unit)
+  left : IO.Promise Unit
   closes : IO.Ref Nat
 
 private instance : TLS.Transport GatedShutdown where
@@ -205,30 +207,57 @@ private instance : TLS.Transport GatedShutdown where
   sendAll t data := t.tcp.sendAll data
   shutdown t := do
     t.entered.resolve ()
-    Async.ofPromise (pure t.gate)
-    t.tcp.shutdown
+    try
+      Async.ofPromise (pure t.gate)
+      -- After an abort the socket is gone, but the write side still completes.
+      if (← t.closes.get) == 0 then t.tcp.shutdown
+    finally
+      t.left.resolve ()
   close t := do
     t.closes.modify (· + 1)
     t.tcp.close
-    -- A deadline can expire before shutdown reaches the transport.
-    t.entered.resolve ()
-    t.gate.resolve (.error (IO.userError "test transport closed"))
 
-/-- Two concurrent shutdowns must agree. Without `expire` both succeed and the transport
-is never closed; with it, the first call's deadline fails both and closes it once. -/
+/-- A shutdown probe whose watchdog reports a timeout when the test fires it, whether or
+not the shutdown has completed by then. -/
+private structure Expiry where
+  started : IO.Promise Unit
+  fire : IO.Promise Unit
+  joined : IO.Promise Unit
+  finished : IO.Promise Unit
+
+private def Expiry.probe (e : Expiry) : TLS.Internal.ShutdownProbe where
+  wait _ _ := do
+    e.started.resolve ()
+    await e.fire
+    throw (IO.userError "TLS shutdown timed out")
+  joined := e.joined.resolve ()
+  finished := e.finished.resolve ()
+
+/-- Two concurrent shutdowns must agree however their success and expiry are ordered. Both
+callers join one shutdown, held at the transport's half-close, before either outcome is
+released. If success commits first, a later expiry must not abort: both succeed and the
+transport stays open. If expiry commits first, a later half-close must not revive it: both
+see the timeout and the transport is closed once. -/
 private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig)
-    (expire : Bool) : Async Unit := do
+    (expireFirst : Bool) : Async Unit := do
   let transport : GatedShutdown :=
-    ⟨← TCP.Socket.Client.mk, ← IO.Promise.new, ← IO.Promise.new, ← IO.mkRef 0⟩
+    ⟨← TCP.Socket.Client.mk, ← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new, ← IO.mkRef 0⟩
+  let expiry : Expiry := ⟨← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new⟩
   try
     transport.tcp.connect addr
-    let config := if expire then { config with shutdownTimeoutMs := 75 } else config
-    let tls ← TLS.Stream.upgrade transport config
+    let tls ← TLS.Internal.Session.openSession transport config ByteArray.empty none expiry.probe
     try
       let first ← async (t := AsyncTask) tls.shutdown
+      await expiry.started
       await transport.entered
       let second ← async (t := AsyncTask) tls.shutdown
-      if expire then
+      await expiry.joined
+      if expireFirst then
+        expiry.fire.resolve ()
+        await expiry.finished
+        check ((← transport.closes.get) == 1) "expiry did not close the transport"
+        transport.gate.resolve (.ok ())
+        await transport.left
         expectError (await first) "timed out"
         expectError (await second) "timed out"
         expectError tls.shutdown "timed out"
@@ -237,12 +266,17 @@ private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientCo
         transport.gate.resolve (.ok ())
         await first
         await second
+        expiry.fire.resolve ()
+        await expiry.finished
+        check ((← transport.closes.get) == 0) "expiry after success closed the transport"
         tls.shutdown
-        check (← tls.recv? 1).isNone "expected authenticated EOF"
-        check ((← transport.closes.get) == 0) "shutdown closed the transport"
+        check (← tls.recv 1).isNone "expected authenticated EOF"
     finally
       tls.close
   finally
+    -- Release anything a failed check left waiting.
+    transport.gate.resolve (.ok ())
+    expiry.fire.resolve ()
     transport.tcp.close
 
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do

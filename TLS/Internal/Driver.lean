@@ -115,6 +115,20 @@ private def Retry.blocksOtherIO (r : Retry) : Bool :=
   | .output _ => true
   | _ => false
 
+/-- Test hooks for `Session.shutdown`, so a test can order a shutdown's expiry against its
+completion and see when a second call joins it. The defaults are the production
+behaviour: the watchdog waits on the real deadline and nothing is observed. Only tests
+should pass anything else. -/
+structure ShutdownProbe where
+  /-- The watchdog's wait: wait for the pending shutdown's reply for up to the given
+  milliseconds and throw if that time passes first. When it throws, the watchdog aborts
+  the session unless the shutdown has completed. -/
+  wait : Reply Unit → UInt32 → Async Unit := fun reply ms => awaitDeadline reply ms "shutdown"
+  /-- Run by a `shutdown` call once it has joined a shutdown that was already pending. -/
+  joined : BaseIO Unit := pure ()
+  /-- Run when the watchdog is done, after any abort it made. -/
+  finished : BaseIO Unit := pure ()
+
 /-- Each run has exclusive access to the engine until it parks. Only bounded mailboxes
 are shared with application tasks and transport continuations. -/
 structure Session (α : Type) where
@@ -125,6 +139,7 @@ structure Session (α : Type) where
   private shared : Std.Mutex Shared
   private machine : IO.Ref Machine
   private shutdownTimeout : UInt32
+  private probe : ShutdownProbe
 
 private def Session.activate (s : Session α) : BaseIO Bool := s.shared.atomically do
   let st ← get
@@ -367,9 +382,11 @@ private def Session.kick (s : Session α) : Async Unit := do
 /-- Start a session over `transport` and wait for the handshake within the configured
 deadline, which starts after the native session is created. `initialCiphertext`, at most
 65536 bytes, is processed before anything read from the transport. On any failure it
-closes the transport, ignoring errors from `close`. -/
+closes the transport, ignoring errors from `close`. `probe` is a test seam for shutdown;
+leave it at its default. -/
 def Session.openSession [ops : Transport α] (transport : α) (config : ClientConfig)
-    (initialCiphertext : ByteArray) (cancel : Option Std.CancellationContext) : Async (Session α) := do
+    (initialCiphertext : ByteArray) (cancel : Option Std.CancellationContext)
+    (probe : ShutdownProbe := {}) : Async (Session α) := do
   let (s, reply) ← try
     validateTimeout config.handshakeTimeoutMs "handshake"
     validateTimeout config.shutdownTimeoutMs "shutdown"
@@ -381,7 +398,7 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
     let shared ← Std.Mutex.new { handshake := some reply }
     let machine ← IO.mkRef { input := initialCiphertext }
     let engine ← Engine.create config
-    pure (Session.mk transport ops engine shared machine config.shutdownTimeoutMs, reply)
+    pure (Session.mk transport ops engine shared machine config.shutdownTimeoutMs probe, reply)
   catch error =>
     closeQuietly (ops.close transport)
     throw error
@@ -490,12 +507,15 @@ def Session.shutdown (s : Session α) : Async Unit := do
       let remaining := deadline - (← IO.monoMsNow)
       try
         if remaining == 0 then throw (.userError "TLS shutdown timed out")
-        awaitDeadline reply remaining.toUInt32 "shutdown"
+        s.probe.wait reply remaining.toUInt32
       catch error => expire error
+      s.probe.finished
     try fork watchdog
     catch error =>
       expire error
       throw error
+  else
+    s.probe.joined
   s.kick
   awaitReply reply
 
