@@ -58,7 +58,7 @@ def run_engine(directory):
             ["pkg-config", f"--{kind.lower()}", *options, "openssl >= 3.5"], text=True
         ))
 
-    flags = flags_for("CFLAGS")
+    cflags = flags_for("CFLAGS")
     if sys.platform.startswith("linux"):
         libraries = flags_for("LIBS", "--static")
         if "TLS_STREAM_OPENSSL_LIBS" not in os.environ:
@@ -67,19 +67,32 @@ def run_engine(directory):
             ).strip())
             archives = {"-lssl": libdir / "libssl.a", "-lcrypto": libdir / "libcrypto.a"}
             libraries = [archives.get(lib, lib) for lib in libraries]
-        flags += [*libraries, "-Wl,--exclude-libs,ALL"]
+        libraries.append("-Wl,--exclude-libs,ALL")
     else:
-        flags += flags_for("LIBS")
+        libraries = flags_for("LIBS")
     sanitizer = ["-g", "-fsanitize=address,undefined"] if os.environ.get("TLS_TEST_SANITIZE") else []
+    cc = [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+          *sanitizer, f"-I{prefix / 'include'}", *cflags]
+    shim = directory / "engine-shim.o"
     subprocess.run(
-        [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
-         *sanitizer, f"-I{prefix / 'include'}", repo / "Tests/engine.c",
-         repo / "native/tls_shim.c", *flags,
+        [*cc, "-DSSL_CTX_load_verify_locations=count_pem_load",
+         "-DSSL_CTX_set_default_verify_paths=count_system_load",
+         "-c", repo / "native/tls_shim.c", "-o", shim],
+        check=True,
+    )
+    subprocess.run(
+        [*cc, repo / "Tests/engine.c", shim, *libraries,
          f"-L{lean_lib}", f"-Wl,-rpath,{lean_lib}", "-lleanshared", "-o", native],
         check=True,
     )
-    subprocess.run([native, directory / "ca.pem", directory / "server.pem",
-                    directory / "server.key"], check=True, timeout=10)
+    rotating_ca = directory / "rotating-ca.pem"
+    rotating_ca.write_bytes((directory / "ca.pem").read_bytes())
+    openssl(directory, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-subj", "/CN=another test CA", "-keyout", "other-ca.key", "-out", "other-ca.pem")
+    subprocess.run([native, rotating_ca, directory / "server.pem",
+                    directory / "server.key", directory / "other-ca.pem"],
+                   check=True, timeout=10,
+                   env={**os.environ, "SSL_CERT_FILE": str(rotating_ca), "SSL_CERT_DIR": ""})
     print("passed in-memory engine", flush=True)
 
 

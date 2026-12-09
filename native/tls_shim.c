@@ -1,5 +1,13 @@
+/* Expose nanosecond stat timestamps and privileged environment checks. */
+#if defined(__linux__)
+#define _GNU_SOURCE
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "tls_shim.h"
 
+#include <errno.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -7,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #if OPENSSL_VERSION_NUMBER < 0x30500000L
 #error "tls-stream requires OpenSSL 3.5 or later"
@@ -66,6 +76,160 @@ static lean_obj_res error(const char *operation, SSL *ssl)
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(message)));
 }
 
+/* The system store has its own slot. Limit the number of retained PEM bundles. */
+enum { PEM_CACHE_SIZE = 8 };
+
+struct trust_key {
+    struct stat file;
+    struct stat directory;
+    const char *directory_path;
+};
+
+struct cached_context {
+    SSL_CTX *ctx;
+    struct trust_key key;
+};
+
+static pthread_mutex_t context_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cached_context system_context, pem_contexts[PEM_CACHE_SIZE];
+static size_t next_pem_context;
+
+static const char *trust_env(const char *name)
+{
+#if defined(__linux__)
+    return secure_getenv(name);
+#elif defined(__APPLE__)
+    return issetugid() ? NULL : getenv(name);
+#else
+    return getenv(name);
+#endif
+}
+
+static int trust_key(const char *path, struct trust_key *key)
+{
+    const char *file = path;
+    if (!*path) {
+        file = trust_env(X509_get_default_cert_file_env());
+        if (!file)
+            file = X509_get_default_cert_file();
+
+        const char *directory = trust_env(X509_get_default_cert_dir_env());
+        if (!directory)
+            directory = X509_get_default_cert_dir();
+        /* Leave relative paths and directory lists to OpenSSL on every connection. */
+        if ((*directory && *directory != '/') || strchr(directory, ':'))
+            return 0;
+        key->directory_path = directory;
+        if (*directory && stat(directory, &key->directory) != 0) {
+            if (errno != ENOENT && errno != ENOTDIR)
+                return 0;
+            key->directory = (struct stat){0};
+        }
+    }
+    return stat(file, &key->file) == 0 && S_ISREG(key->file.st_mode);
+}
+
+#if defined(__APPLE__)
+#define st_mtim st_mtimespec
+#define st_ctim st_ctimespec
+#endif
+
+static int same_file(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           a->st_size == b->st_size && a->st_mode == b->st_mode &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+static int same_trust(const struct trust_key *a, const struct trust_key *b)
+{
+    return same_file(&a->file, &b->file) &&
+           (!a->directory_path || (strcmp(a->directory_path, b->directory_path) == 0 &&
+                                   same_file(&a->directory, &b->directory)));
+}
+
+static struct cached_context *find_context(const struct trust_key *key)
+{
+    if (key->directory_path)
+        return system_context.ctx && same_trust(key, &system_context.key) ? &system_context : NULL;
+    for (size_t i = 0; i < PEM_CACHE_SIZE; ++i)
+        if (pem_contexts[i].ctx && same_trust(key, &pem_contexts[i].key))
+            return &pem_contexts[i];
+    return NULL;
+}
+
+static SSL_CTX *new_client_context(const char *path, const char **failure)
+{
+    *failure = "could not configure OpenSSL client context";
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION))
+        goto fail;
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    *failure = "could not load certificate authorities";
+    if (*path ? SSL_CTX_load_verify_locations(ctx, path, NULL) : SSL_CTX_set_default_verify_paths(ctx))
+        return ctx;
+fail:
+    SSL_CTX_free(ctx);
+    return NULL;
+}
+
+static SSL_CTX *client_context(const char *path, const char **failure)
+{
+    *failure = "could not retain OpenSSL client context";
+    struct trust_key key = {0}, after = {0};
+    if (!trust_key(path, &key))
+        return new_client_context(path, failure);
+
+    pthread_mutex_lock(&context_lock);
+    struct cached_context *cached = find_context(&key);
+    SSL_CTX *ctx = cached && SSL_CTX_up_ref(cached->ctx) ? cached->ctx : NULL;
+    pthread_mutex_unlock(&context_lock);
+    if (cached)
+        return ctx;
+
+    /* Parsing can block. A concurrent miss may load its own context. */
+    ctx = new_client_context(path, failure);
+    if (!ctx || !trust_key(path, &after) || !same_trust(&key, &after))
+        return ctx;
+    /* OpenSSL accepts missing or unreadable defaults. Retry those on the next connection. */
+    if (!*path) {
+        STACK_OF(X509_OBJECT) *objects = X509_STORE_get1_objects(SSL_CTX_get_cert_store(ctx));
+        int count = sk_X509_OBJECT_num(objects);
+        sk_X509_OBJECT_pop_free(objects, X509_OBJECT_free);
+        if (count <= 0) {
+            ERR_clear_error();
+            return ctx;
+        }
+    }
+
+    char *directory = key.directory_path ? strdup(key.directory_path) : NULL;
+    if (key.directory_path && !directory)
+        return ctx;
+    key.directory_path = directory;
+
+    struct cached_context replaced = {0};
+    pthread_mutex_lock(&context_lock);
+    cached = find_context(&key);
+    if (!cached && SSL_CTX_up_ref(ctx)) {
+        cached = &system_context;
+        if (*path) {
+            cached = &pem_contexts[next_pem_context];
+            next_pem_context = (next_pem_context + 1) % PEM_CACHE_SIZE;
+        }
+        replaced = *cached;
+        *cached = (struct cached_context){ .ctx = ctx, .key = key };
+        directory = NULL;
+    }
+    pthread_mutex_unlock(&context_lock);
+    free(directory);
+    free((void *)replaced.key.directory_path);
+    SSL_CTX_free(replaced.ctx);
+    return ctx;
+}
+
 static lean_object *byte_array(const unsigned char *bytes, size_t size)
 {
     lean_object *array = lean_alloc_sarray(1, size, size);
@@ -112,17 +276,10 @@ lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_ob
     struct session *session = calloc(1, sizeof(*session));
     if (!session)
         return error("could not allocate a session", NULL);
-    const char *failure = "could not configure OpenSSL client context";
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    const char *failure;
+    SSL_CTX *ctx = client_context(path, &failure);
     BIO *internal = NULL;
-    if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION))
-        goto fail;
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
-    SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    failure = "could not load certificate authorities";
-    if (!(*path ? SSL_CTX_load_verify_locations(ctx, path, NULL)
-                : SSL_CTX_set_default_verify_paths(ctx)))
+    if (!ctx)
         goto fail;
 
     failure = "could not allocate an OpenSSL session";
