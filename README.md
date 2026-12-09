@@ -6,7 +6,7 @@ An independent Lean 4 library for asynchronous TLS clients and STARTTLS. It uses
 
 The project pins Lean **4.37.0-rc2**, which provides explicit TCP socket close. Install [elan](https://github.com/leanprover/elan), a C compiler, `pkg-config`, and OpenSSL **3.5 or later** with development headers. Use the OpenSSL 3.5 LTS series for new deployments.
 
-On Debian 13, install `build-essential pkg-config libssl-dev ca-certificates`. On macOS, install the Homebrew packages and build the library.
+On Debian 13, install `build-essential pkg-config libssl-dev libzstd-dev zlib1g-dev ca-certificates`. On macOS, install the Homebrew packages and build the library.
 
 ```sh
 brew install pkgconf openssl@3
@@ -14,7 +14,7 @@ export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PAT
 lake build
 ```
 
-Lake builds the C shim as a shared library and propagates it through the Lean library target. For custom OpenSSL installations, set `PKG_CONFIG_PATH` or supply both `TLS_STREAM_OPENSSL_CFLAGS` and `TLS_STREAM_OPENSSL_LIBS` as newline-separated compiler and linker arguments. Run executables with `lake exe` or `lake env` so the loader can find the shim. For standalone deployment, put the shim and its OpenSSL dependencies on the platform’s library search path.
+Lake builds the C shim as a shared library and propagates it through the Lean library target. For custom OpenSSL installations, set `PKG_CONFIG_PATH` or supply both `TLS_STREAM_OPENSSL_CFLAGS` and `TLS_STREAM_OPENSSL_LIBS` as newline-separated compiler and linker arguments. On Linux, use position-independent `libssl.a` and `libcrypto.a` from your system OpenSSL installation. The shim keeps those definitions private because Lean exports bundled crypto symbols of its own. Custom linker overrides on Linux must include the two archive paths. Run executables with `lake exe` or `lake env` so the loader can find the shim. For standalone deployment, put the shim and its OpenSSL dependencies on the platform’s library search path.
 
 ## Use as a dependency
 
