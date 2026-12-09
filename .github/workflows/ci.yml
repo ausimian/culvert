@@ -39,3 +39,4 @@ jobs:
         env:
           TLS_STREAM_WERROR: '1'
           TLS_TEST_SANITIZE: '1'
+      - run: lake lint TLS TLS.Http
