@@ -1,3 +1,4 @@
+import TLS.Internal.Async
 import TLS.Socket
 
 namespace TLS
