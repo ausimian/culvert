@@ -300,6 +300,9 @@ lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_ob
     if (!*name || strlen(name) != lean_string_size(identity) - 1 ||
         strlen(path) != lean_string_size(ca_file) - 1)
         return error(TLS_FAIL_ARGUMENT, "invalid peer identity or trust path", NULL);
+    /* SNI rejects a longer name with a queued error, so it must be refused here. */
+    if (!is_ip && strlen(name) > TLSEXT_MAXLEN_host_name)
+        return error(TLS_FAIL_ARGUMENT, "DNS name is longer than 255 bytes", NULL);
 
     struct session *session = calloc(1, sizeof(*session));
     if (!session)
@@ -317,15 +320,21 @@ lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_ob
     SSL_CTX_free(ctx);
     ctx = NULL;
 
-    failure = (struct failure){TLS_FAIL_ARGUMENT, "could not configure certificate identity"};
     SSL *ssl = session->ssl;
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
-    if (is_ip) {
-        if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name))
-            goto fail;
-    } else if (!X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), name, 0) || !SSL_set_tlsext_host_name(ssl, name)) {
+    /* The identity setters reject an identity without queuing an error, and OpenSSL 4
+       rejects more DNS names than OpenSSL 3. A failed allocation queues one. */
+    ERR_clear_error();
+    if (!(is_ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name)
+                : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), name, 0))) {
+        failure = ERR_peek_error()
+                      ? (struct failure){TLS_FAIL_INTERNAL, "could not configure certificate identity"}
+                      : (struct failure){TLS_FAIL_ARGUMENT, is_ip ? "invalid IP address" : "invalid DNS name"};
         goto fail;
     }
+    failure = (struct failure){TLS_FAIL_INTERNAL, "could not configure SNI"};
+    if (!is_ip && !SSL_set_tlsext_host_name(ssl, name))
+        goto fail;
 
     failure = (struct failure){TLS_FAIL_INTERNAL, "could not allocate a BIO pair"};
     if (!BIO_new_bio_pair(&internal, BIO_CAPACITY, &session->network, BIO_CAPACITY))

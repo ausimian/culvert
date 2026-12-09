@@ -5,6 +5,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern void lean_initialize_runtime_module(void);
@@ -21,6 +22,39 @@ int count_system_load(SSL_CTX *ctx)
 {
     ++system_loads;
     return SSL_CTX_set_default_verify_paths(ctx);
+}
+
+/* When nonnegative, the number of OpenSSL allocations to allow before one fails. */
+static long countdown = -1;
+
+static int fail_allocation(void)
+{
+    return countdown >= 0 && countdown-- == 0;
+}
+
+static void *test_malloc(size_t size, const char *file, int line)
+{
+    (void)file;
+    (void)line;
+    return fail_allocation() ? NULL : malloc(size);
+}
+
+static void *test_realloc(void *data, size_t size, const char *file, int line)
+{
+    (void)file;
+    (void)line;
+    if (size == 0) {
+        free(data);
+        return NULL;
+    }
+    return fail_allocation() ? NULL : realloc(data, size);
+}
+
+static void test_free(void *data, const char *file, int line)
+{
+    (void)file;
+    (void)line;
+    free(data);
 }
 
 static lean_object *take(lean_object *result)
@@ -170,9 +204,46 @@ static void exchange(lean_object *client, SSL_CTX *ctx, int trusted)
     BIO_free(network);
 }
 
+/* The kind of failure the shim raised. */
+static enum tls_failure failure_kind(lean_object *result)
+{
+    assert(lean_io_result_is_error(result));
+    lean_object *error = lean_io_result_get_error(result);
+    lean_object *other = lean_mk_io_error_other_error(0, lean_mk_string(""));
+    assert(lean_ptr_tag(error) == lean_ptr_tag(other));
+    lean_dec(other);
+    return (enum tls_failure)(lean_ctor_get_uint32(error, sizeof(void *)) & 0xFF);
+}
+
+/* Fail each OpenSSL allocation in turn while creating a session. None of them is the
+   caller's fault, so each must be reported as internal. */
+static void allocation_failures(lean_object *identity, uint8_t is_ip, lean_object *ca)
+{
+    for (long n = 0;; ++n) {
+        assert(n < 100000);
+        countdown = n;
+        lean_object *result = tls_stream_create(identity, is_ip, ca);
+        int failed = countdown < 0;
+        countdown = -1;
+        /* OpenSSL survives some failed allocations. */
+        if (lean_io_result_is_ok(result)) {
+            lean_object *client = take(result);
+            lean_dec(take(tls_stream_dispose(client)));
+            lean_dec(client);
+        } else {
+            assert(failed && failure_kind(result) == TLS_FAIL_INTERNAL);
+            lean_dec(result);
+        }
+        if (!failed)
+            return;
+    }
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 5);
+    /* This must precede OpenSSL's first allocation. */
+    assert(CRYPTO_set_mem_functions(test_malloc, test_realloc, test_free) == 1);
     lean_initialize_runtime_module();
     lean_io_mark_end_initialization();
 
@@ -191,6 +262,13 @@ int main(int argc, char **argv)
     exchange(take(tls_stream_create(host, 0, ca)), ctx, 1);
     exchange(take(tls_stream_create(host, 0, system)), ctx, 1);
     assert(pem_loads == 2 && system_loads == 1);
+
+    /* The CA file is cached, so only the session itself allocates. */
+    lean_object *ip = lean_mk_string("127.0.0.1");
+    allocation_failures(host, 0, ca);
+    allocation_failures(ip, 1, ca);
+    lean_dec(ip);
+    assert(pem_loads == 2);
 
     assert(remove(argv[1]) == 0);
     lean_object *missing = tls_stream_create(host, 0, ca);
