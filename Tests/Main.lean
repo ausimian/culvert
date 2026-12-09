@@ -444,6 +444,15 @@ private def samples : List TLS.Error :=
 #check_failure fun (config : TLS.ClientConfig) =>
   TLS.Socket.connectHost "localhost" 443 config
 
+/-- Identities that every supported OpenSSL rejects are invalid arguments. A name longer
+than 255 bytes is too long for SNI. -/
+private def invalidIdentities (config : TLS.ClientConfig) : Async Unit := do
+  let peers : List TLS.PeerIdentity :=
+    [.ip "256.1.1.1", .ip "1.2.3", .ip "[::1]", .ip "localhost",
+     .dns (String.ofList (List.replicate 256 'a'))]
+  for peer in peers do
+    expectError (TLS.Internal.Engine.create { config with peer }) (· matches .invalidArgument _)
+
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
   let config : TLS.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
@@ -471,6 +480,7 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     expectError (TLS.Socket.connect addr { config with peer := .dns "other.test" })
       (verification hostnameMismatch)
   | _ =>
+    if mode == "ip" then invalidIdentities config
     -- connectHost takes no peer identity; the server must authenticate as the host.
     let tls ← if mode == "dns" then
         TLS.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
