@@ -159,7 +159,8 @@ instance : Transport Std.Async.TCP.Socket.Client where
   close := Std.Async.TCP.Socket.Client.close
 
 -- Opaque handles in the eventual implementation:
--- ClientConfig, Stream (α : Type)
+-- ClientSettings (trust store and timeouts),
+-- ClientConfig (ClientSettings plus the peer identity), Stream (α : Type)
 
 abbrev Socket := Stream Std.Async.TCP.Socket.Client
 
@@ -223,7 +224,7 @@ def startTls (tcp : Std.Async.TCP.Socket.Client)
 
 Before this call, the application sends the plaintext protocol's upgrade request, parses and validates the complete success response, stops plaintext I/O, and passes any bytes beyond the plaintext boundary as initial ciphertext. There is no generic STARTTLS command: SMTP, IMAP, LDAP and PostgreSQL negotiate upgrades differently. After the call, all access is through the TLS handle. Direct TLS is just TCP connect followed by upgrade with an empty prefix. If connection establishment or handshake fails, close any socket already allocated before propagating the original error.
 
-Optional hostname convenience: `Std.Async.DNS.getAddrInfo` resolves a host/service asynchronously to `Array Std.Net.IPAddr`. A proposed `TLS.Socket.connectHost (host : String) (port : UInt16) (config : TLS.ClientConfig) : Std.Async.Async TLS.Socket` can use this result, construct `Std.Net.SocketAddress` values with the requested port, and try addresses under a bounded deadline (cleaning up failed connections). Preserve the original hostname as the expected peer identity and DNS SNI name, not the resolved IP address. This needs no new native DNS binding.
+Optional hostname convenience: `Std.Async.DNS.getAddrInfo` resolves a host/service asynchronously to `Array Std.Net.IPAddr`. `TLS.Socket.connectHost (host : String) (port : UInt16) (settings : TLS.ClientSettings := {}) : Std.Async.Async TLS.Socket` uses this result, constructs `Std.Net.SocketAddress` values with the requested port, and tries addresses under a bounded deadline (cleaning up failed connections). Preserve the original hostname as the expected peer identity and DNS SNI name, not the resolved IP address. The settings deliberately carry no peer identity, so a caller cannot supply one that the hostname would silently replace. This needs no new native DNS binding.
 
 ## 6. Optional HTTP interoperability
 

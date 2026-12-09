@@ -16,11 +16,10 @@ inductive TrustStore where
   | pemFile (path : System.FilePath)
   deriving Inhabited, Repr
 
-/-- Authenticated TLS client settings. Timeouts must be positive. -/
-structure ClientConfig where
-  /-- The identity the server certificate must match. `Socket.connectHost` replaces it
-  with the DNS name it was given. -/
-  peer : PeerIdentity
+/-- TLS client settings other than the peer identity: the trust store and deadlines.
+`Socket.connectHost` takes these and authenticates the hostname it resolves. Timeouts must
+be positive. -/
+structure ClientSettings where
   /-- The certificate authorities used to verify the server's chain. -/
   trust : TrustStore := .system
   /-- The TCP connect deadline in milliseconds for `Socket.connect`. In
@@ -34,6 +33,14 @@ structure ClientConfig where
   alerts. It starts at the first call; concurrent calls share it, so they can wait less.
   On expiry the stream is aborted and its transport closed. -/
   shutdownTimeoutMs : UInt32 := 5000
+  deriving Repr
+
+/-- Authenticated TLS client settings: the `ClientSettings` plus the identity the server
+must prove. Fields of both can be given together, as in
+`{ peer := .dns "example.org", trust := .system }`. -/
+structure ClientConfig extends ClientSettings where
+  /-- The identity the server certificate must match. -/
+  peer : PeerIdentity
   deriving Repr
 
 end TLS

@@ -299,6 +299,11 @@ private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientCo
     expiry.fire.resolve ()
     transport.tcp.close
 
+-- connectHost authenticates its host, so it must not accept a peer it would ignore.
+#guard_msgs (drop info) in
+#check_failure fun (config : TLS.ClientConfig) =>
+  TLS.Socket.connectHost "localhost" 443 config
+
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
   let config : TLS.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
@@ -319,7 +324,9 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     expectError (TLS.Socket.connect addr { config with peer := .dns "other.test" })
       "hostname mismatch"
   | _ =>
-    let tls ← if mode == "dns" then TLS.Socket.connectHost "localhost" port config
+    -- connectHost takes no peer identity; the server must authenticate as the host.
+    let tls ← if mode == "dns" then
+        TLS.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
       else TLS.Socket.connect addr (if mode == "ip" then
         { config with peer := .ip "127.0.0.1" }
       else if mode == "shutdown-timeout" then { config with shutdownTimeoutMs := 75 }
