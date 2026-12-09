@@ -233,6 +233,26 @@ private def Expiry.probe (e : Expiry) : TLS.Internal.ShutdownProbe where
   joined := e.joined.resolve ()
   finished := e.finished.resolve ()
 
+/-- Wait for `checkpoint`, which the test reaches while every one of `shutdowns` is still
+held. If a shutdown ends first, it will never reach the checkpoint, so fail at once with
+its outcome rather than hang. A checkpoint already reached takes priority, so a shutdown
+that ends just after it is reported by the test's next step instead. -/
+private def reach (checkpoint : IO.Promise Unit) (name : String)
+    (shutdowns : List (String × AsyncTask Unit)) : Async Unit := do
+  let outcome : IO.Promise (Option (String × Except IO.Error Unit)) ← IO.Promise.new
+  -- `result?`, not `await`: once a shutdown ends, the checkpoint may be dropped unresolved.
+  BaseIO.chainTask checkpoint.result? fun reached =>
+    if reached.isSome then outcome.resolve none else pure ()
+  for (label, task) in shutdowns do
+    BaseIO.chainTask task fun result => outcome.resolve (some (label, result))
+  -- The callbacks race each other, so check the checkpoint again once a shutdown wins.
+  if let some (label, result) ← await outcome then
+    if ← checkpoint.isResolved then return
+    let ended := match result with
+      | .ok () => "succeeded"
+      | .error error => s!"failed with '{error}'"
+    throw (IO.userError s!"{label} shutdown {ended} before {name}")
+
 /-- Two concurrent shutdowns must agree however their success and expiry are ordered. Both
 callers join one shutdown, held at the transport's half-close, before either outcome is
 released. If success commits first, a later expiry must not abort: both succeed and the
@@ -248,10 +268,10 @@ private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientCo
     let tls ← TLS.Internal.Session.openSession transport config ByteArray.empty none expiry.probe
     try
       let first ← async (t := AsyncTask) tls.shutdown
-      await expiry.started
-      await transport.entered
+      reach expiry.started "its watchdog started" [("first", first)]
+      reach transport.entered "it reached the half-close" [("first", first)]
       let second ← async (t := AsyncTask) tls.shutdown
-      await expiry.joined
+      reach expiry.joined "the second call joined it" [("first", first), ("second", second)]
       if expireFirst then
         expiry.fire.resolve ()
         await expiry.finished
