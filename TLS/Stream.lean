@@ -53,4 +53,9 @@ and later operations raise `TLS.Error.closed`. -/
 def close (stream : Stream α) : IO Unit := stream.session.close
 
 end Stream
+
+/-- The stream for a session that `Session.openSession` returned. For `Connection`, which
+opens its session directly so that `close` can reach it during the handshake. -/
+def Internal.Session.toStream (session : Internal.Session α) : Stream α := ⟨session⟩
+
 end TLS
