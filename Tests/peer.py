@@ -153,7 +153,8 @@ def serve(listener, ctx, mode, names):
                 peer.sendall(b"B" * size)
                 assert read_exactly(peer, size) == b"A" * size
             else:
-                expected = b"message!" if mode == "selector" else b"lean tls"
+                expected = (b"message!" if mode in {"selector", "selector-busy"}
+                            else b"lean tls")
                 assert read_exactly(peer, len(expected)) == expected
                 peer.sendall(expected)
             peer.unwrap().close()
@@ -187,9 +188,9 @@ def run_case(executable, directory, mode):
 
 CASES = [
     "echo", "ip", "dns", "tls12", "fragment", "duplex", "selector",
-    "starttls", "managed", "denied", "upgrade-fail", "prefix", "wrong-host",
-    "untrusted", "expired", "truncated", "timeout", "cancel", "abort",
-    "abort-write", "final-data", "shutdown-timeout",
+    "selector-busy", "starttls", "managed", "denied", "upgrade-fail", "prefix",
+    "wrong-host", "untrusted", "expired", "truncated", "timeout", "cancel",
+    "abort", "abort-write", "final-data", "shutdown-timeout",
 ]
 
 

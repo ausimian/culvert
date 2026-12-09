@@ -51,6 +51,44 @@ private def selector (tls : TLS.Socket) : Async Unit := do
   check ((← readExactly tls.recv? 5) == "sage!".toUTF8) "selector dropped its remainder"
   closeHandshake tls
 
+/-- Delegate to `inner`, pausing registration at `gate` so a test can order two
+selections' registrations after both have polled. -/
+private def gated (inner : Selector α) (entered gate registered : IO.Promise Unit) :
+    Selector α where
+  tryFn := inner.tryFn
+  registerFn waiter := do
+    entered.resolve ()
+    await gate
+    inner.registerFn waiter
+    registered.resolve ()
+  unregisterFn := inner.unregisterFn
+
+private def selectorBusy (tls : TLS.Socket) : Async Unit := do
+  -- Identical calls in one body, which the compiler is free to merge into one value.
+  let first := tls.recvSelector 3
+  let second := tls.recvSelector 3
+  let promises ← (List.range 6).mapM fun _ => IO.Promise.new
+  let [entered₁, gate₁, registered₁, entered₂, gate₂, registered₂] := promises
+    | throw (IO.userError "unreachable")
+  let firstTask ← async (t := AsyncTask) <|
+    Selectable.one #[⟨gated first entered₁ gate₁ registered₁, pure⟩]
+  let secondTask ← async (t := AsyncTask) <|
+    Selectable.one #[⟨gated second entered₂ gate₂ registered₂, pure⟩]
+  -- Both selections have polled. The first registers; the second is rejected and its
+  -- cleanup runs while the first is still waiting.
+  await entered₁
+  await entered₂
+  gate₁.resolve ()
+  await registered₁
+  gate₂.resolve ()
+  expectError (await secondTask) "outstanding receive"
+  -- The first selection's receiver must survive that cleanup, so a poll is still busy.
+  expectError (Selectable.tryOne #[⟨tls.recvSelector 3, pure⟩]) "outstanding receive"
+  tls.send "message!".toUTF8
+  check ((← await firstTask) == some "mes".toUTF8) "first selection received wrong data"
+  check ((← readExactly tls.recv? 5) == "sage!".toUTF8) "selector dropped its remainder"
+  closeHandshake tls
+
 private def duplex (tls : TLS.Socket) : Async Unit := do
   let count := 2 * 1024 * 1024
   let a := ByteArray.mk (Array.replicate count 65)
@@ -181,6 +219,7 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
       match mode with
       | "echo" | "ip" | "dns" | "fragment" | "tls12" => echo tls
       | "selector" => selector tls
+      | "selector-busy" => selectorBusy tls
       | "duplex" => duplex tls
       | "abort" => abortPending tls
       | "final-data" =>

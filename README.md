@@ -55,7 +55,7 @@ With an existing `Std.Async.TCP.Socket.Client`, call `TLS.Socket.upgrade tcp con
 ## Stream behavior
 
 - `recv?` returns up to the requested positive size. Decrypted data can come in smaller chunks. `none` means the peer sent an authenticated `close_notify`. An abrupt TCP EOF raises an I/O error.
-- One receive or receive selection can be outstanding at a time, alongside a write. Construct a fresh `recvSelector` for each selection. If another selector wins, any decrypted bytes remain available for a later receive.
+- One receive or receive selection can be outstanding at a time, alongside a write. A second concurrent receive or selection raises an I/O error and leaves the first in place. A `recvSelector` can be reused across selections. If another selector wins, any decrypted bytes remain available for a later receive.
 - `sendAll` queues up to eight calls in submission order and returns when the underlying transport accepts their ciphertext. A full queue raises an I/O error.
 - `shutdown` sends and waits for `close_notify`, then shuts down the transport’s write side. A peer can send final application data during shutdown. Read that data concurrently if the protocol permits it, since the stream holds at most one decrypted TLS record. Call `close` when finished.
 - `close` aborts pending I/O and is safe to repeat. Connect, handshake, and shutdown have configurable deadlines. Connect and upgrade also accept an optional `Std.CancellationContext`. Close aborts an outstanding send or receive.
