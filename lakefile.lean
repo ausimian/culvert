@@ -35,16 +35,27 @@ input_file shimSource where
 input_file shimHeader where
   path := "native" / "tls_shim.h"
 
-target tlsShim pkg : System.FilePath := do
-  let source ← shimSource.fetch
-  let header ← shimHeader.fetch
-  let flags ← opensslFlags "--cflags" "TLS_STREAM_OPENSSL_CFLAGS"
-  let includeDir ← getLeanIncludeDir
-  let sources := source.zipWith (fun c _ => c) header
-  -- Dependents compile the shim too, so a new compiler warning must not fail their builds.
+input_file engineSource where
+  path := "Tests" / "engine.c"
+
+-- Dependents compile the shim too, so a new compiler warning must not fail their builds.
+private def warningFlags : IO (Array String) := do
   let werror := if (← IO.getEnv "TLS_STREAM_WERROR") == some "1" then #["-Werror"] else #[]
-  buildO (pkg.buildDir / "native" / "tls_shim.o") sources
-    #["-I", includeDir.toString] (flags ++ #["-std=c11", "-fPIC", "-Wall", "-Wextra"] ++ werror)
+  return #["-std=c11", "-Wall", "-Wextra"] ++ werror
+
+/-- Compile a C source that includes the shim header against OpenSSL and Lean. -/
+private def buildShimO (oFile : System.FilePath) (source : Job System.FilePath)
+    (flags : Array String) : FetchM (Job System.FilePath) := do
+  let header ← shimHeader.fetch
+  let cflags ← opensslFlags "--cflags" "TLS_STREAM_OPENSSL_CFLAGS"
+  let includeDir ← getLeanIncludeDir
+  -- The Lean include directory is a weak argument, so trace the toolchain instead.
+  buildO oFile (source.zipWith (fun c _ => c) header)
+    #["-I", includeDir.toString] (cflags ++ (← warningFlags) ++ flags)
+    (extraDepTrace := getLeanTrace)
+
+target tlsShim pkg : System.FilePath := do
+  buildShimO (pkg.buildDir / "native" / "tls_shim.o") (← shimSource.fetch) #["-fPIC"]
 
 private def opensslLinkFlags : IO (Array String) := do
   unless System.Platform.isLinux do
@@ -68,16 +79,22 @@ private def opensslLinkFlags : IO (Array String) := do
     throw (IO.userError "TLS_STREAM_OPENSSL_LIBS must specify libssl.a and libcrypto.a on Linux")
   return flags.push "-Wl,--exclude-libs,ALL"
 
+/-- On Linux, make `job` depend on the static OpenSSL archives in the link flags. -/
+private def traceOpensslArchives (job : Job α) (flags : Array String) : FetchM (Job α) := do
+  let mut job := job
+  unless System.Platform.isLinux do
+    return job
+  for flag in flags do
+    if flag.endsWith "/libssl.a" || flag.endsWith "/libcrypto.a" then
+      let archive ← inputFile ⟨flag⟩ false
+      job := job.zipWith (fun value _ => value) archive
+  return job
+
 target tlsNative pkg : Dynlib := do
-  let mut obj ← tlsShim.fetch
   let flags ← opensslLinkFlags
   -- Lean's runtime also exports crypto symbols. On ELF, the OpenSSL archives
   -- above supply local definitions so the loader cannot mix implementations.
-  if System.Platform.isLinux then
-    for flag in flags do
-      if flag.endsWith "/libssl.a" || flag.endsWith "/libcrypto.a" then
-        let archive ← inputFile ⟨flag⟩ false
-        obj := obj.zipWith (fun path _ => path) archive
+  let obj ← traceOpensslArchives (← tlsShim.fetch) flags
   let name := "tls_stream_shim"
   let library := pkg.sharedLibDir / nameToSharedLib name
   if System.Platform.isLinux then
@@ -93,3 +110,32 @@ lean_lib TLS where
 
 lean_exe «tls-tests» where
   root := `Tests.Main
+
+/--
+The in-memory engine test: `Tests/engine.c` linked against its own build of
+the shim, with trust-store loads redirected to counters. Set
+`TLS_TEST_SANITIZE=1` when building to enable ASan and UBSan.
+-/
+target engineTest pkg : System.FilePath := do
+  let sanitize := if (← IO.getEnv "TLS_TEST_SANITIZE").any (!·.isEmpty)
+    then #["-g", "-fsanitize=address,undefined"] else #[]
+  let shim ← buildShimO (pkg.buildDir / "native" / "engine-shim.o") (← shimSource.fetch)
+    (#["-pthread",
+       "-DSSL_CTX_load_verify_locations=count_pem_load",
+       "-DSSL_CTX_set_default_verify_paths=count_system_load"] ++ sanitize)
+  let main ← buildShimO (pkg.buildDir / "native" / "engine.o") (← engineSource.fetch)
+    (#["-pthread"] ++ sanitize)
+  let flags ← opensslLinkFlags
+  let objs ← traceOpensslArchives (main.zipWith (·, ·) shim) flags
+  let leanLib ← getLeanLibDir
+  let exe := pkg.binDir / "tls-engine-test"
+  let traceArgs := #["-pthread"] ++ sanitize ++ flags
+  objs.mapM fun (main, shim) => do
+    addLeanTrace
+    addPlatformTrace
+    addPureTrace traceArgs "traceArgs"
+    let art ← buildArtifactUnlessUpToDate exe (ext := System.FilePath.exeExtension)
+        (exe := true) (restore := true) do
+      compileExe exe (#[main.toString, shim.toString] ++ traceArgs ++
+        #[s!"-L{leanLib}", s!"-Wl,-rpath,{leanLib}", "-lleanshared"])
+    return art.path
