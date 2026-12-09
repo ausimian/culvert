@@ -33,9 +33,6 @@ private def opensslFlags (kind override : String) : IO (Array String) := do
 input_file shimSource where
   path := "native" / "tls_shim.c"
 
-input_file shimHeader where
-  path := "native" / "tls_shim.h"
-
 input_file engineSource where
   path := "Tests" / "engine.c"
 
@@ -44,16 +41,47 @@ private def warningFlags : IO (Array String) := do
   let werror := if (← IO.getEnv "TLS_STREAM_WERROR") == some "1" then #["-Werror"] else #[]
   return #["-std=c11", "-Wall", "-Wextra"] ++ werror
 
+/--
+Trace the contents of every file the preprocessor reads for `source`, as
+listed by `cc -M` with the compile arguments. The headers an object depends
+on can change in place without changing its flags, for example when OpenSSL
+is upgraded. Plain `-M` lists system headers too; `-MM` would miss an OpenSSL
+installed under `/usr/include`.
+-/
+private def includedFilesTrace (source : System.FilePath) (args : Array String) :
+    JobM BuildTrace := do
+  -- A private depfile, since the scan runs even when the object is current.
+  let rules ← IO.FS.withTempFile fun _ depFile => do
+    -- The scan's options come last, so they win over any in `args`.
+    discard <| captureProc' {
+      cmd := "cc", args := #[source.toString] ++ args ++ #["-M", "-MF", depFile.toString]
+    }
+    IO.FS.readFile depFile
+  -- The first rule is `targets: files`, with backslash-newline continuations
+  -- and spaces in paths escaped with a backslash. `-MP` adds an empty rule
+  -- for each header after it.
+  let lines := ((rules.replace "\\\r\n" " ").replace "\\\n" " ").splitOn "\n"
+  let some files := lines.findSome? fun line =>
+      let words := pkgConfigArgs line
+      (words.findIdx? (·.endsWith ":")).map fun i => words.extract (i + 1) words.size
+    | error s!"unexpected dependency rules for {source}:\n{rules}"
+  let mut trace := BuildTrace.nil "included files"
+  for file in files do
+    trace := trace.mix (← BuildTrace.compute (System.FilePath.mk (file.replace "$$" "$")))
+  return trace
+
 /-- Compile a C source that includes the shim header against OpenSSL and Lean. -/
 private def buildShimO (oFile : System.FilePath) (source : Job System.FilePath)
     (flags : Array String) : FetchM (Job System.FilePath) := do
-  let header ← shimHeader.fetch
   let cflags ← opensslFlags "--cflags" "TLS_STREAM_OPENSSL_CFLAGS"
   let includeDir ← getLeanIncludeDir
+  let weakArgs := #["-I", includeDir.toString]
+  let traceArgs := cflags ++ (← warningFlags) ++ flags
+  let source ← source.mapM fun file => do
+    addTrace (← includedFilesTrace file (weakArgs ++ traceArgs))
+    return file
   -- The Lean include directory is a weak argument, so trace the toolchain instead.
-  buildO oFile (source.zipWith (fun c _ => c) header)
-    #["-I", includeDir.toString] (cflags ++ (← warningFlags) ++ flags)
-    (extraDepTrace := getLeanTrace)
+  buildO oFile source weakArgs traceArgs (extraDepTrace := getLeanTrace)
 
 target tlsShim pkg : System.FilePath := do
   buildShimO (pkg.buildDir / "native" / "tls_shim.o") (← shimSource.fetch) #["-fPIC"]
