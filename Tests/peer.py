@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Run the Lean executable against local Python/OpenSSL peers."""
+"""Run the Lean executable against local Python/OpenSSL peers, and the engine test."""
 
+import argparse
 import concurrent.futures
 import os
-import shlex
 import socket
 import ssl
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -45,51 +44,12 @@ def create_certs(directory):
             "-enddate", "20200101000000Z", "-out", "expired.pem")
 
 
-def run_engine(directory):
-    repo = Path(__file__).resolve().parents[1]
-    prefix = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
-    lean_lib = prefix / "lib" / "lean"
-    native = directory / "engine-test"
-    def flags_for(kind, *options):
-        override = os.environ.get(f"TLS_STREAM_OPENSSL_{kind}")
-        if override is not None:
-            return override.splitlines()
-        return shlex.split(subprocess.check_output(
-            ["pkg-config", f"--{kind.lower()}", *options, "openssl >= 3.5"], text=True
-        ))
-
-    cflags = flags_for("CFLAGS")
-    if sys.platform.startswith("linux"):
-        libraries = flags_for("LIBS", "--static")
-        if "TLS_STREAM_OPENSSL_LIBS" not in os.environ:
-            libdir = Path(subprocess.check_output(
-                ["pkg-config", "--variable=libdir", "openssl >= 3.5"], text=True
-            ).strip())
-            archives = {"-lssl": libdir / "libssl.a", "-lcrypto": libdir / "libcrypto.a"}
-            libraries = [archives.get(lib, lib) for lib in libraries]
-        libraries.append("-Wl,--exclude-libs,ALL")
-    else:
-        libraries = flags_for("LIBS")
-    sanitizer = ["-g", "-fsanitize=address,undefined"] if os.environ.get("TLS_TEST_SANITIZE") else []
-    cc = [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
-          *sanitizer, f"-I{prefix / 'include'}", *cflags]
-    shim = directory / "engine-shim.o"
-    subprocess.run(
-        [*cc, "-DSSL_CTX_load_verify_locations=count_pem_load",
-         "-DSSL_CTX_set_default_verify_paths=count_system_load",
-         "-c", repo / "native/tls_shim.c", "-o", shim],
-        check=True,
-    )
-    subprocess.run(
-        [*cc, repo / "Tests/engine.c", shim, *libraries,
-         f"-L{lean_lib}", f"-Wl,-rpath,{lean_lib}", "-lleanshared", "-o", native],
-        check=True,
-    )
+def run_engine(engine, directory):
     rotating_ca = directory / "rotating-ca.pem"
     rotating_ca.write_bytes((directory / "ca.pem").read_bytes())
     openssl(directory, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
             "-subj", "/CN=another test CA", "-keyout", "other-ca.key", "-out", "other-ca.pem")
-    subprocess.run([native, rotating_ca, directory / "server.pem",
+    subprocess.run([engine, rotating_ca, directory / "server.pem",
                     directory / "server.key", directory / "other-ca.pem"],
                    check=True, timeout=10,
                    env={**os.environ, "SSL_CERT_FILE": str(rotating_ca), "SSL_CERT_DIR": ""})
@@ -225,22 +185,37 @@ def run_case(executable, directory, mode):
     print(f"passed {mode}", flush=True)
 
 
+CASES = [
+    "echo", "ip", "dns", "tls12", "fragment", "duplex", "selector",
+    "starttls", "managed", "denied", "upgrade-fail", "prefix", "wrong-host",
+    "untrusted", "expired", "truncated", "timeout", "cancel", "abort",
+    "abort-write", "final-data", "shutdown-timeout",
+]
+
+
 def main():
-    executable, *modes = sys.argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__)
+    # Absolute paths keep subprocess from searching PATH for names like ./tls-tests.
+    parser.add_argument("--engine", type=os.path.abspath,
+                        help="the in-memory engine test built by `lake build engineTest`")
+    parser.add_argument("client", type=os.path.abspath, help="the tls-tests executable")
+    parser.add_argument("modes", nargs="*", metavar="mode",
+                        help="cases to run (default: all, including engine)")
+    args = parser.parse_args()
+    unknown = [mode for mode in args.modes if mode not in {"engine", *CASES}]
+    if unknown:
+        parser.error(f"unknown mode: {', '.join(unknown)}")
+    run_all = not args.modes
+    if (run_all or "engine" in args.modes) and args.engine is None:
+        parser.error("the engine case needs --engine")
     with tempfile.TemporaryDirectory(prefix="tls-stream-") as directory:
         directory = Path(directory)
         create_certs(directory)
-        if not modes or "engine" in modes:
-            run_engine(directory)
-        cases = modes or [
-            "echo", "ip", "dns", "tls12", "fragment", "duplex", "selector",
-            "starttls", "managed", "denied", "upgrade-fail", "prefix", "wrong-host",
-            "untrusted", "expired", "truncated", "timeout", "cancel", "abort",
-            "abort-write", "final-data", "shutdown-timeout",
-        ]
-        for mode in cases:
+        if run_all or "engine" in args.modes:
+            run_engine(args.engine, directory)
+        for mode in CASES if run_all else args.modes:
             if mode != "engine":
-                run_case(executable, directory, mode)
+                run_case(args.client, directory, mode)
 
 
 if __name__ == "__main__":
