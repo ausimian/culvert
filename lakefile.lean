@@ -41,8 +41,10 @@ target tlsShim pkg : System.FilePath := do
   let flags ← opensslFlags "--cflags" "TLS_STREAM_OPENSSL_CFLAGS"
   let includeDir ← getLeanIncludeDir
   let sources := source.zipWith (fun c _ => c) header
+  -- Dependents compile the shim too, so a new compiler warning must not fail their builds.
+  let werror := if (← IO.getEnv "TLS_STREAM_WERROR") == some "1" then #["-Werror"] else #[]
   buildO (pkg.buildDir / "native" / "tls_shim.o") sources
-    #["-I", includeDir.toString] (flags ++ #["-std=c11", "-fPIC", "-Wall", "-Wextra", "-Werror"])
+    #["-I", includeDir.toString] (flags ++ #["-std=c11", "-fPIC", "-Wall", "-Wextra"] ++ werror)
 
 private def opensslLinkFlags : IO (Array String) := do
   unless System.Platform.isLinux do

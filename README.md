@@ -14,7 +14,7 @@ export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PAT
 lake build
 ```
 
-Lake builds the C shim as a shared library and propagates it through the Lean library target. For custom OpenSSL installations, set `PKG_CONFIG_PATH` or supply both `TLS_STREAM_OPENSSL_CFLAGS` and `TLS_STREAM_OPENSSL_LIBS` as newline-separated compiler and linker arguments. On Linux, use position-independent `libssl.a` and `libcrypto.a` from your system OpenSSL installation. The shim keeps those definitions private because Lean exports bundled crypto symbols of its own. Custom linker overrides on Linux must include the two archive paths. Run executables with `lake exe` or `lake env` so the loader can find the shim. For standalone deployment, put the shim and its OpenSSL dependencies on the platform’s library search path.
+Lake builds the C shim as a shared library and propagates it through the Lean library target. For custom OpenSSL installations, set `PKG_CONFIG_PATH` or supply both `TLS_STREAM_OPENSSL_CFLAGS` and `TLS_STREAM_OPENSSL_LIBS` as newline-separated compiler and linker arguments. On Linux, use position-independent `libssl.a` and `libcrypto.a` from your system OpenSSL installation. The shim keeps those definitions private because Lean exports bundled crypto symbols of its own. Custom linker overrides on Linux must include the two archive paths. The shim compiles with warnings enabled but not fatal. Set `TLS_STREAM_WERROR=1` to treat them as errors, as CI does. Run executables with `lake exe` or `lake env` so the loader can find the shim. For standalone deployment, put the shim and its OpenSSL dependencies on the platform’s library search path.
 
 ## Use as a dependency
 
@@ -64,7 +64,7 @@ With an existing `Std.Async.TCP.Socket.Client`, call `TLS.Socket.upgrade tcp con
 ## Test
 
 ```sh
-lake build TLS tls-tests
+TLS_STREAM_WERROR=1 lake build TLS tls-tests
 lake env python3 Tests/peer.py .lake/build/bin/tls-tests
 python3 Tests/downstream.py
 ```
