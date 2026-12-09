@@ -33,6 +33,7 @@ tls-stream/
 ├── TLS.lean
 ├── TLS/
 │   ├── Config.lean
+│   ├── Error.lean
 │   ├── Transport.lean
 │   ├── Stream.lean
 │   ├── Socket.lean
@@ -196,7 +197,7 @@ end TLS
 
 The stream captures its underlying transport implementation at construction (alternatively put `[Transport α]` on operations). Use namespace functions and dot notation, not public raw OpenSSL handles. Socket-specific forwarding functions may be supplied if needed for convenient dot notation.
 
-`recv?` returns up to the requested length, with `none` meaning authenticated clean EOF, never merely “not ready.” Reject zero-size receives or document them explicitly. `sendAll` preserves order and resolves after its ciphertext is accepted by the underlying transport, not after an acknowledgement from the peer. Report failures through `IO.Error` at the Async boundary; retain structured TLS diagnostics internally. `shutdown` is an asynchronous TLS shutdown operation; `close` is a prompt, idempotent abort/cleanup request rather than an unbounded wait.
+`recv?` returns up to the requested length, with `none` meaning authenticated clean EOF, never merely “not ready.” Reject zero-size receives or document them explicitly. `sendAll` preserves order and resolves after its ciphertext is accepted by the underlying transport, not after an acknowledgement from the peer. Report failures through `IO.Error` at the Async boundary, since `Std.Http.Transport` and the rest of `Std.Async` work in `IO`. Each failure the library raises is a `TLS.Error` (see Errors below), encoded in that `IO.Error` so that callers can recover it. `shutdown` is an asynchronous TLS shutdown operation; `close` is a prompt, idempotent abort/cleanup request rather than an unbounded wait.
 
 ### Direct connection
 
@@ -225,6 +226,16 @@ def startTls (tcp : Std.Async.TCP.Socket.Client)
 Before this call, the application sends the plaintext protocol's upgrade request, parses and validates the complete success response, stops plaintext I/O, and passes any bytes beyond the plaintext boundary as initial ciphertext. There is no generic STARTTLS command: SMTP, IMAP, LDAP and PostgreSQL negotiate upgrades differently. After the call, all access is through the TLS handle. Direct TLS is just TCP connect followed by upgrade with an empty prefix. If connection establishment or handshake fails, close any socket already allocated before propagating the original error.
 
 Optional hostname convenience: `Std.Async.DNS.getAddrInfo` resolves a host/service asynchronously to `Array Std.Net.IPAddr`. `TLS.Socket.connectHost (host : String) (port : UInt16) (settings : TLS.ClientSettings := {}) : Std.Async.Async TLS.Socket` uses this result, constructs `Std.Net.SocketAddress` values with the requested port, and tries addresses under a bounded deadline (cleaning up failed connections). Preserve the original hostname as the expected peer identity and DNS SNI name, not the resolved IP address. The settings deliberately carry no peer identity, so a caller cannot supply one that the hostname would silently replace. This needs no new native DNS binding.
+
+### Errors
+
+`TLS.Error` in `TLS.Error` names every failure the library raises: `timeout` and `cancelled` carry the `TLS.Operation` (connect, DNS lookup, handshake or shutdown), followed by `closed`, `receiveBusy`, `sendQueueFull`, `writeClosed`, `invalidState`, `invalidArgument`, `trustStore`, `noAddresses`, `verification` (OpenSSL’s `X509_V_ERR_*` code and text), `protocol` (the operation and OpenSSL’s error queue), `peerClosed`, `truncated` and `internal`.
+
+`IO.Error` is a closed inductive, so the error travels as `IO.userError` with a stable encoding: the message, then a tag holding the constructor and its non-text fields, as in `TLS handshake failed: hostname mismatch: … [TLS.Error.verification 62]`. `TLS.Error.toIOError` encodes and `TLS.Error.ofIOError? : IO.Error → Option TLS.Error` decodes. Decoding takes the last tag, rebuilds the candidate error from the tag and the text before it, and accepts it only if it re-encodes to exactly the input. Text fields come last in a message, so they need no escaping. The decoder therefore never matches prose, rewording a message changes the encoder and decoder together, and the encoding survives `IO.userError ∘ toString`, which `Std.Http` uses to rewrap errors. Transport errors are not wrapped and decode to `none`.
+
+The native shim classifies its own failures. It raises `IO.Error.otherError` with a failure kind in the low byte of the code and, for verification failures, the `SSL_get_verify_result` code above it. A failed SSL operation is classified as verification when the verify result is set, and as truncation when OpenSSL reports an unexpected EOF. `TLS.Error.truncated` is reserved for EOF after the handshake; during the handshake it is a handshake failure. `TLS.Internal.Engine` converts these errors into `TLS.Error` at the FFI boundary, so the public encoding has a single implementation in Lean.
+
+Mapping onto other `IO.Error` constructors such as `timeExpired` or `resourceBusy` was rejected: transport errors use them too, so a TCP timeout could not be told apart from a TLS one, the operation and verification code would be lost, and `toString` would add an error code to every message. Raising errors in `EIO TLS.Error` was also rejected because the `Transport` methods and `Std.Http.Transport` are in `IO`.
 
 ## 6. Optional HTTP interoperability
 

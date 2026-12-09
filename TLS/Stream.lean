@@ -12,14 +12,18 @@ structure Stream (α : Type) where
 namespace Stream
 
 /-- Take ownership of a connected byte transport and authenticate the peer. On any
-failure the transport is closed. Stop all raw I/O before calling this function. -/
+failure the transport is closed. Stop all raw I/O before calling this function. A rejected
+certificate raises `TLS.Error.verification`, and an expired handshake deadline raises
+`TLS.Error.timeout .handshake`. -/
 def upgrade [Transport α] (transport : α) (config : ClientConfig)
     (initialCiphertext : ByteArray := ByteArray.empty)
     (cancel : Option Std.CancellationContext := none) : Async (Stream α) :=
   Stream.mk <$> Internal.Session.openSession transport config initialCiphertext cancel
 
 /-- Send a sequence of buffers in order. Resolves after the ciphertext is sent
-through the underlying transport. Up to eight calls may be queued at once. -/
+through the underlying transport. Up to eight calls may be queued at once: another raises
+`TLS.Error.sendQueueFull`, and a call after `shutdown` begins raises
+`TLS.Error.writeClosed`. -/
 def sendAll (stream : Stream α) (data : Array ByteArray) : Async Unit :=
   stream.session.sendAll data
 
@@ -27,22 +31,25 @@ def sendAll (stream : Stream α) (data : Array ByteArray) : Async Unit :=
 def send (stream : Stream α) (data : ByteArray) : Async Unit :=
   stream.sendAll #[data]
 
-/-- Receive up to `size` decrypted bytes. `none` means authenticated EOF. A
-zero size or a second outstanding receive/selection raises an I/O error. -/
+/-- Receive up to `size` decrypted bytes. `none` means authenticated EOF. A zero size
+raises `TLS.Error.invalidArgument`, a second outstanding receive or selection raises
+`TLS.Error.receiveBusy`, and EOF without close_notify raises `TLS.Error.truncated`. -/
 def recv? (stream : Stream α) (size : UInt64) : Async (Option ByteArray) :=
   stream.session.recv size
 
 /-- Select on decrypted input. A selection that would be a second outstanding receive
-raises an I/O error without disturbing the first. Losing a selection leaves any decrypted
+raises `TLS.Error.receiveBusy` without disturbing the first. Losing a selection leaves any decrypted
 bytes available to the next receive. -/
 def recvSelector (stream : Stream α) (size : UInt64) : Selector (Option ByteArray) :=
   stream.session.recvSelector size
 
 /-- Exchange TLS close_notify alerts and shut down the transport's write side. Concurrent
-calls share one shutdown, its deadline and its result. -/
+calls share one shutdown, its deadline and its result. On expiry they raise
+`TLS.Error.timeout .shutdown`, and so do later operations on the aborted stream. -/
 def shutdown (stream : Stream α) : Async Unit := stream.session.shutdown
 
-/-- Abort outstanding operations and close the underlying transport. Idempotent. -/
+/-- Abort outstanding operations and close the underlying transport. Idempotent. Pending
+and later operations raise `TLS.Error.closed`. -/
 def close (stream : Stream α) : IO Unit := stream.session.close
 
 end Stream

@@ -18,17 +18,19 @@ def upgrade (tcp : TCP.Socket.Client) (config : ClientConfig)
   Stream.upgrade tcp config initialCiphertext cancel
 
 /-- Open a plain TCP connection to `addr` within `timeout` milliseconds, which must be
-positive. The socket is closed if the connection fails, times out, or is cancelled. -/
+positive. The socket is closed if the connection fails, times out, or is cancelled. Expiry
+raises `TLS.Error.timeout .connect` and cancellation `TLS.Error.cancelled .connect`; a
+failed connect raises the transport's error. -/
 def connectTCP (addr : Std.Net.SocketAddress) (timeout : UInt32)
     (cancel : Option Std.CancellationContext := none) : Async TCP.Socket.Client := do
-  Internal.validateTimeout timeout "connect"
+  Internal.validateTimeout timeout .connect
   if let some ctx := cancel then
-    if ← ctx.isCancelled then throw (.userError "TLS connect cancelled")
+    if ← ctx.isCancelled then throw (Error.cancelled .connect).toIOError
   let tcp ← TCP.Socket.Client.mk
   try
     let reply ← IO.Promise.new
     Internal.fork (Internal.complete (tcp.connect addr) reply)
-    Internal.awaitDeadline reply timeout "connect" cancel
+    Internal.awaitDeadline reply timeout .connect cancel
     return tcp
   catch error =>
     Internal.closeQuietly tcp.close
@@ -48,19 +50,19 @@ so it likewise ignores `config.peer`. -/
 def connectHost (host : String) (port : UInt16) (settings : ClientSettings := {})
     (cancel : Option Std.CancellationContext := none) : Async Socket := do
   let config : ClientConfig := { settings with peer := .dns host }
-  Internal.validateTimeout config.connectTimeoutMs "connect"
+  Internal.validateTimeout config.connectTimeoutMs .connect
   if let some ctx := cancel then
-    if ← ctx.isCancelled then throw (.userError "TLS connect cancelled")
+    if ← ctx.isCancelled then throw (Error.cancelled .connect).toIOError
   let deadline := (← IO.monoMsNow) + config.connectTimeoutMs.toNat
   let reply ← IO.Promise.new
   Internal.fork (Internal.complete (DNS.getAddrInfo host (toString port)) reply)
-  let addresses ← Internal.awaitDeadline reply config.connectTimeoutMs "DNS lookup" cancel
-  let mut last := IO.userError "TLS DNS lookup returned no addresses"
+  let addresses ← Internal.awaitDeadline reply config.connectTimeoutMs .dnsLookup cancel
+  let mut last := Error.noAddresses.toIOError
   for ip in addresses do
     let remaining := deadline - (← IO.monoMsNow)
-    if remaining == 0 then throw (.userError "TLS connect timed out")
+    if remaining == 0 then throw (Error.timeout .connect).toIOError
     if let some ctx := cancel then
-      if ← ctx.isCancelled then throw (.userError "TLS connect cancelled")
+      if ← ctx.isCancelled then throw (Error.cancelled .connect).toIOError
     let addr := match ip with
       | .v4 ip => Std.Net.SocketAddress.v4 ⟨ip, port⟩
       | .v6 ip => Std.Net.SocketAddress.v6 ⟨ip, port⟩

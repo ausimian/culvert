@@ -34,7 +34,8 @@ private def withPlain (s : Connection) (action : Async α) : Async α := do
   let enter : IO Unit := s.atomic do
     match ← get with
     | .plain active => set (Phase.plain (active + 1))
-    | _ => throw (.userError "TLS connection is no longer in plaintext mode")
+    | .closed => throw Error.closed.toIOError
+    | _ => throw (Error.invalidState "connection is no longer in plaintext mode").toIOError
   enter
   try
     action
@@ -43,35 +44,44 @@ private def withPlain (s : Connection) (action : Async α) : Async α := do
       if let .plain active ← get then set (Phase.plain (active - 1))
     leave
 
-/-- Receive up to `size` plaintext bytes, or `none` at EOF. Fails once upgrade has
-begun or the connection is closed. -/
+/-- Receive up to `size` plaintext bytes, or `none` at EOF. Raises
+`TLS.Error.invalidState` once upgrade has begun, or `TLS.Error.closed` once the connection
+is closed. -/
 def recv? (s : Connection) (size : UInt64) : Async (Option ByteArray) :=
   s.withPlain (s.tcp.recv? size)
 
-/-- Send plaintext buffers in order. Fails once upgrade has begun or the connection is
-closed. -/
+/-- Send plaintext buffers in order. Raises `TLS.Error.invalidState` once upgrade has
+begun, or `TLS.Error.closed` once the connection is closed. -/
 def sendAll (s : Connection) (data : Array ByteArray) : Async Unit :=
   s.withPlain (s.tcp.sendAll data)
 
 /-- Send one plaintext buffer. Equivalent to `sendAll #[data]`. -/
 def send (s : Connection) (data : ByteArray) : Async Unit := s.sendAll #[data]
 
-/-- Upgrade once plaintext operations have quiesced. On an active plaintext
-operation, the attempt is rejected before ownership changes. -/
+/-- Upgrade once plaintext operations have quiesced. On an active plaintext operation, or
+after an upgrade, the attempt raises `TLS.Error.invalidState` before ownership changes. If
+the connection is closed before or during the upgrade, it raises `TLS.Error.closed`, unless
+the handshake had already failed with another `TLS.Error`. -/
 def upgrade (s : Connection) (config : ClientConfig)
     (initialCiphertext : ByteArray := ByteArray.empty)
     (cancel : Option Std.CancellationContext := none) : Async Socket := do
   let beginUpgrade : IO Unit := s.atomic do
     match ← get with
     | .plain 0 => set Phase.upgrading
-    | .plain _ => throw (.userError "TLS upgrade requires quiescent plaintext I/O")
-    | _ => throw (.userError "TLS connection cannot be upgraded in its current phase")
+    | .plain _ => throw (Error.invalidState "upgrade requires quiescent plaintext I/O").toIOError
+    | .closed => throw Error.closed.toIOError
+    | _ => throw (Error.invalidState "connection cannot be upgraded in its current phase").toIOError
   beginUpgrade
   let socket ← try
     Socket.upgrade s.tcp config initialCiphertext cancel
   catch error =>
-    let markClosed : IO Unit := s.atomic (set Phase.closed)
-    markClosed
+    let markClosed : IO Bool := s.atomic do
+      let closed := (← get) matches .closed
+      set Phase.closed
+      return closed
+    -- A concurrent `close` interrupts the handshake with a transport error, so report the
+    -- close instead. Keep a TLS failure, such as a rejected certificate, that came first.
+    if (← markClosed) && (Error.ofIOError? error).isNone then throw Error.closed.toIOError
     throw error
   let commit : IO Bool := s.atomic do
     if let .upgrading ← get then
@@ -81,7 +91,7 @@ def upgrade (s : Connection) (config : ClientConfig)
   let committed ← commit
   unless committed do
     Internal.closeQuietly socket.close
-    throw (.userError "TLS connection closed during upgrade")
+    throw Error.closed.toIOError
   return socket
 
 /-- Close the current plaintext or TLS connection, interrupting pending I/O. -/

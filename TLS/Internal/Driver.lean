@@ -8,9 +8,9 @@ namespace TLS.Internal
 
 open Std.Async
 
-private def closedError : IO.Error := .userError "TLS stream is closed"
-private def readBusy : IO.Error := .userError "TLS stream already has an outstanding receive"
-private def badSize : IO.Error := .userError "TLS receive size must be positive"
+private def closedError : IO.Error := Error.closed.toIOError
+private def readBusy : IO.Error := Error.receiveBusy.toIOError
+private def badSize : IO.Error := (Error.invalidArgument "receive size must be positive").toIOError
 
 private inductive Receiver where
   | direct (size : Nat) (reply : Reply (Option ByteArray))
@@ -123,7 +123,7 @@ structure ShutdownProbe where
   /-- The watchdog's wait: wait for the pending shutdown's reply for up to the given
   milliseconds and throw if that time passes first. When it throws, the watchdog aborts
   the session unless the shutdown has completed. -/
-  wait : Reply Unit → UInt32 → Async Unit := fun reply ms => awaitDeadline reply ms "shutdown"
+  wait : Reply Unit → UInt32 → Async Unit := fun reply ms => awaitDeadline reply ms .shutdown
   /-- Run by a `shutdown` call once it has joined a shutdown that was already pending. -/
   joined : BaseIO Unit := pure ()
   /-- Run when the watchdog is done, after any abort it made. -/
@@ -185,17 +185,22 @@ private def Session.publishRead (s : Session α) (data : Option ByteArray) : Bas
 private def retry (m : Machine) (step : Engine.Step) : IO Retry :=
   match step with
   | .wantRead =>
-    if m.inputEOF then throw (.userError "TLS transport ended without close_notify")
+    if m.inputEOF then
+      -- Truncation only matters once application data can flow.
+      let error := if m.phase matches .handshake then
+        Error.protocol .handshake "transport ended without close_notify"
+      else Error.truncated ""
+      throw error.toIOError
     else pure (.input m.inputGen)
   | .wantWrite => pure (.output m.outputGen)
-  | _ => throw (.userError "TLS engine returned an unexpected operation result")
+  | _ => throw (Error.internal "engine returned an unexpected operation result").toIOError
 
 private def Session.controlStep (s : Session α) (m : Machine) : IO Machine := do
   match m.phase with
   | .handshake =>
     match ← Engine.handshake s.engine with
     | .done .. => return { m with phase := .handshakeFlush }
-    | .cleanEof => throw (.userError "TLS peer closed during handshake")
+    | .cleanEof => throw (Error.peerClosed .handshake).toIOError
     | step => return { m with control := ← retry m step }
   | _ =>
     match ← Engine.shutdown s.engine with
@@ -228,7 +233,7 @@ private def Session.writeStep (s : Session α) (m : Machine) (data : ByteArray) 
       return { m with write := .ready, writeOffset := 0, writeIndex := m.writeIndex + 1,
                       preferRead := true }
     return { m with write := .ready, writeOffset := offset, preferRead := true }
-  | .cleanEof => throw (.userError "TLS peer closed during write")
+  | .cleanEof => throw (Error.peerClosed .write).toIOError
   | step => return { m with write := ← retry m step, preferRead := true }
 
 private def Session.finishHandshake (s : Session α) : BaseIO Unit :=
@@ -268,7 +273,7 @@ private def Session.receiveResult (s : Session α) (m : Machine)
     return { m with reading := false, inputEOF := true, inputGen := m.inputGen + 1 }
   | some bytes =>
     if bytes.isEmpty || bytes.size > 16384 then
-      throw (.userError "TLS transport returned an invalid ciphertext chunk")
+      throw (Error.internal "transport returned an invalid ciphertext chunk").toIOError
     return { m with reading := false, input := bytes, inputOffset := 0 }
 
 private def Session.feed (s : Session α) (m : Machine) : IO Machine := do
@@ -388,12 +393,12 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
     (initialCiphertext : ByteArray) (cancel : Option Std.CancellationContext)
     (probe : ShutdownProbe := {}) : Async (Session α) := do
   let (s, reply) ← try
-    validateTimeout config.handshakeTimeoutMs "handshake"
-    validateTimeout config.shutdownTimeoutMs "shutdown"
+    validateTimeout config.handshakeTimeoutMs .handshake
+    validateTimeout config.shutdownTimeoutMs .shutdown
     if initialCiphertext.size > 65536 then
-      throw (.userError "TLS read-ahead exceeds 65536 bytes")
+      throw (Error.invalidArgument "read-ahead exceeds 65536 bytes").toIOError
     if let some ctx := cancel then
-      if ← ctx.isCancelled then throw (.userError "TLS handshake cancelled")
+      if ← ctx.isCancelled then throw (Error.cancelled .handshake).toIOError
     let reply ← IO.Promise.new
     let shared ← Std.Mutex.new { handshake := some reply }
     let machine ← IO.mkRef { input := initialCiphertext }
@@ -404,7 +409,7 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
     throw error
   try
     s.kick
-    awaitDeadline reply config.handshakeTimeoutMs "handshake" cancel
+    awaitDeadline reply config.handshakeTimeoutMs .handshake cancel
     return s
   catch error =>
     closeQuietly (s.abort error)
@@ -417,8 +422,8 @@ def Session.sendAll (s : Session α) (data : Array ByteArray) : Async Unit := do
   s.shared.atomically (m := IO) do
     let st ← get
     if let some error := st.terminal then throw error
-    if st.writeClosed || st.shutdown.isSome then throw (.userError "TLS write side is closing")
-    if st.writes.size >= 8 then throw (.userError "TLS send queue is full")
+    if st.writeClosed || st.shutdown.isSome then throw Error.writeClosed.toIOError
+    if st.writes.size >= 8 then throw Error.sendQueueFull.toIOError
     set { st with writes := st.writes.push ⟨data, reply⟩, revision := st.revision + 1 }
   s.kick
   awaitReply reply
@@ -506,7 +511,7 @@ def Session.shutdown (s : Session α) : Async Unit := do
     let watchdog : Async Unit := do
       let remaining := deadline - (← IO.monoMsNow)
       try
-        if remaining == 0 then throw (.userError "TLS shutdown timed out")
+        if remaining == 0 then throw (Error.timeout .shutdown).toIOError
         s.probe.wait reply remaining.toUInt32
       catch error => expire error
       s.probe.finished
