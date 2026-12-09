@@ -58,22 +58,44 @@ static void register_class(void)
     session_class = lean_register_external_class(finalize, foreach);
 }
 
-static lean_obj_res error(const char *operation, SSL *ssl)
+/* Append `part` to `message`, after ": " unless it is the first part. Truncates silently. */
+static void append(char *message, size_t size, size_t *used, const char *part)
+{
+    if (*used >= size - 1)
+        return;
+    int n = snprintf(message + *used, size - *used, "%s%s", *used ? ": " : "", part);
+    if (n > 0)
+        *used += (size_t)n < size - *used ? (size_t)n : size - 1 - *used;
+}
+
+/* Raise a failure of `kind`, and drain the OpenSSL error queue into its details. A failed
+   SSL operation is reclassified as a verification failure or a truncation when OpenSSL
+   reports one. */
+static lean_obj_res error(enum tls_failure kind, const char *summary, SSL *ssl)
 {
     char message[1024];
-    size_t used = (size_t)snprintf(message, sizeof(message), "TLS %s", operation);
+    size_t used = 0;
+    message[0] = '\0';
+    if (summary)
+        append(message, sizeof(message), &used, summary);
+    uint32_t code = 0;
     long verify = ssl ? SSL_get_verify_result(ssl) : X509_V_OK;
-    if (verify != X509_V_OK)
-        used += (size_t)snprintf(message + used, sizeof(message) - used, ": %s",
-                                X509_verify_cert_error_string(verify));
-    for (unsigned long code; (code = ERR_get_error()) != 0;) {
-        if (used >= sizeof(message) - 2)
-            continue;
-        char detail[256];
-        ERR_error_string_n(code, detail, sizeof(detail));
-        used += (size_t)snprintf(message + used, sizeof(message) - used, ": %s", detail);
+    if (kind == TLS_FAIL_PROTOCOL && verify != X509_V_OK) {
+        kind = TLS_FAIL_VERIFY;
+        if (verify > 0 && verify <= 0xFFFFFF)
+            code = (uint32_t)verify << 8;
+        append(message, sizeof(message), &used, X509_verify_cert_error_string(verify));
     }
-    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(message)));
+    for (unsigned long queued; (queued = ERR_get_error()) != 0;) {
+        if (kind == TLS_FAIL_PROTOCOL && ERR_GET_LIB(queued) == ERR_LIB_SSL &&
+            ERR_GET_REASON(queued) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
+            kind = TLS_FAIL_TRUNCATED;
+        char detail[256];
+        ERR_error_string_n(queued, detail, sizeof(detail));
+        append(message, sizeof(message), &used, detail);
+    }
+    code |= (uint32_t)kind;
+    return lean_io_result_mk_error(lean_mk_io_error_other_error(code, lean_mk_string(message)));
 }
 
 /* The system store has its own slot. Limit the number of retained PEM bundles. */
@@ -159,16 +181,22 @@ static struct cached_context *find_context(const struct trust_key *key)
     return NULL;
 }
 
-static SSL_CTX *new_client_context(const char *path, const char **failure)
+/* Why session setup failed. */
+struct failure {
+    enum tls_failure kind;
+    const char *summary;
+};
+
+static SSL_CTX *new_client_context(const char *path, struct failure *failure)
 {
-    *failure = "could not configure OpenSSL client context";
+    *failure = (struct failure){TLS_FAIL_INTERNAL, "could not configure OpenSSL client context"};
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION))
         goto fail;
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
     SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    *failure = "could not load certificate authorities";
+    *failure = (struct failure){TLS_FAIL_TRUST, "could not load certificate authorities"};
     if (*path ? SSL_CTX_load_verify_locations(ctx, path, NULL) : SSL_CTX_set_default_verify_paths(ctx))
         return ctx;
 fail:
@@ -176,9 +204,9 @@ fail:
     return NULL;
 }
 
-static SSL_CTX *client_context(const char *path, const char **failure)
+static SSL_CTX *client_context(const char *path, struct failure *failure)
 {
-    *failure = "could not retain OpenSSL client context";
+    *failure = (struct failure){TLS_FAIL_INTERNAL, "could not retain OpenSSL client context"};
     struct trust_key key = {0}, after = {0};
     if (!trust_key(path, &key))
         return new_client_context(path, failure);
@@ -247,7 +275,7 @@ static lean_obj_res result(enum tls_status status, size_t count, lean_object *by
     return lean_io_result_mk_ok(value);
 }
 
-static lean_obj_res ssl_result(SSL *ssl, int code, const char *operation)
+static lean_obj_res ssl_result(SSL *ssl, int code)
 {
     switch (code) {
     case SSL_ERROR_WANT_READ:
@@ -260,7 +288,7 @@ static lean_obj_res ssl_result(SSL *ssl, int code, const char *operation)
         ERR_clear_error();
         return result(TLS_CLEAN_EOF, 0, NULL);
     default:
-        return error(operation, ssl);
+        return error(TLS_FAIL_PROTOCOL, NULL, ssl);
     }
 }
 
@@ -271,25 +299,25 @@ lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_ob
     const char *path = lean_string_cstr(ca_file);
     if (!*name || strlen(name) != lean_string_size(identity) - 1 ||
         strlen(path) != lean_string_size(ca_file) - 1)
-        return error("invalid peer identity or trust path", NULL);
+        return error(TLS_FAIL_ARGUMENT, "invalid peer identity or trust path", NULL);
 
     struct session *session = calloc(1, sizeof(*session));
     if (!session)
-        return error("could not allocate a session", NULL);
-    const char *failure;
+        return error(TLS_FAIL_INTERNAL, "could not allocate a session", NULL);
+    struct failure failure;
     SSL_CTX *ctx = client_context(path, &failure);
     BIO *internal = NULL;
     if (!ctx)
         goto fail;
 
-    failure = "could not allocate an OpenSSL session";
+    failure = (struct failure){TLS_FAIL_INTERNAL, "could not allocate an OpenSSL session"};
     session->ssl = SSL_new(ctx);
     if (!session->ssl)
         goto fail;
     SSL_CTX_free(ctx);
     ctx = NULL;
 
-    failure = "could not configure certificate identity";
+    failure = (struct failure){TLS_FAIL_ARGUMENT, "could not configure certificate identity"};
     SSL *ssl = session->ssl;
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     if (is_ip) {
@@ -299,7 +327,7 @@ lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_ob
         goto fail;
     }
 
-    failure = "could not allocate a BIO pair";
+    failure = (struct failure){TLS_FAIL_INTERNAL, "could not allocate a BIO pair"};
     if (!BIO_new_bio_pair(&internal, BIO_CAPACITY, &session->network, BIO_CAPACITY))
         goto fail;
     SSL_set_bio(ssl, internal, internal);
@@ -308,7 +336,7 @@ lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_ob
     pthread_once(&class_once, register_class);
     return lean_io_result_mk_ok(lean_alloc_external(session_class, session));
 fail: {
-        lean_object *failure_result = error(failure, session->ssl);
+        lean_object *failure_result = error(failure.kind, failure.summary, session->ssl);
         SSL_CTX_free(ctx);
         BIO_free(internal);
         finalize(session);
@@ -323,7 +351,7 @@ lean_obj_res tls_stream_handshake(b_lean_obj_arg handle)
     int rc = SSL_do_handshake(session->ssl);
     /* SSL_get_error must run on this thread before any other OpenSSL call. */
     return rc == 1 ? result(TLS_DONE, 0, NULL)
-                   : ssl_result(session->ssl, SSL_get_error(session->ssl, rc), "handshake failed");
+                   : ssl_result(session->ssl, SSL_get_error(session->ssl, rc));
 }
 
 lean_obj_res tls_stream_read(b_lean_obj_arg handle)
@@ -334,7 +362,7 @@ lean_obj_res tls_stream_read(b_lean_obj_arg handle)
     ERR_clear_error();
     int rc = SSL_read_ex(session->ssl, bytes, sizeof(bytes), &count);
     return rc == 1 ? result(TLS_DONE, count, byte_array(bytes, count))
-                   : ssl_result(session->ssl, SSL_get_error(session->ssl, rc), "read failed");
+                   : ssl_result(session->ssl, SSL_get_error(session->ssl, rc));
 }
 
 lean_obj_res tls_stream_write(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
@@ -342,14 +370,14 @@ lean_obj_res tls_stream_write(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_
     struct session *session = lean_get_external_data(handle);
     size_t length = lean_sarray_size(bytes);
     if (offset >= length)
-        return error("invalid write offset", NULL);
+        return error(TLS_FAIL_INTERNAL, "invalid write offset", NULL);
     length -= offset;
     if (length > RECORD_SIZE)
         length = RECORD_SIZE;
     size_t count;
     ERR_clear_error();
     int rc = SSL_write_ex(session->ssl, lean_sarray_cptr(bytes) + offset, length, &count);
-    return rc == 1 ? result(TLS_DONE, count, NULL) : ssl_result(session->ssl, SSL_get_error(session->ssl, rc), "write failed");
+    return rc == 1 ? result(TLS_DONE, count, NULL) : ssl_result(session->ssl, SSL_get_error(session->ssl, rc));
 }
 
 lean_obj_res tls_stream_shutdown(b_lean_obj_arg handle)
@@ -367,7 +395,7 @@ lean_obj_res tls_stream_shutdown(b_lean_obj_arg handle)
         ERR_clear_error();
         return result(TLS_SHUTDOWN_SENT, 0, NULL);
     }
-    return ssl_result(session->ssl, code, "shutdown failed");
+    return ssl_result(session->ssl, code);
 }
 
 lean_obj_res tls_stream_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
@@ -375,12 +403,12 @@ lean_obj_res tls_stream_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t
     struct session *session = lean_get_external_data(handle);
     size_t length = lean_sarray_size(bytes);
     if (offset >= length)
-        return error("invalid feed offset", NULL);
+        return error(TLS_FAIL_INTERNAL, "invalid feed offset", NULL);
     size_t count;
     ERR_clear_error();
     if (!BIO_write_ex(session->network, lean_sarray_cptr(bytes) + offset, length - offset, &count)) {
         if (!BIO_should_retry(session->network))
-            return error("could not feed ciphertext", NULL);
+            return error(TLS_FAIL_INTERNAL, "could not feed ciphertext", NULL);
         count = 0;
     }
     return lean_io_result_mk_ok(lean_box(count));
@@ -399,7 +427,7 @@ lean_obj_res tls_stream_drain(b_lean_obj_arg handle)
     ERR_clear_error();
     if (!BIO_read_ex(session->network, lean_sarray_cptr(bytes), pending, &count)) {
         lean_dec(bytes);
-        return error("could not drain ciphertext", NULL);
+        return error(TLS_FAIL_INTERNAL, "could not drain ciphertext", NULL);
     }
     lean_sarray_set_size(bytes, count);
     return lean_io_result_mk_ok(bytes);
@@ -410,7 +438,7 @@ lean_obj_res tls_stream_end_input(b_lean_obj_arg handle)
     struct session *session = lean_get_external_data(handle);
     ERR_clear_error();
     if (BIO_shutdown_wr(session->network) != 1)
-        return error("could not mark transport EOF", NULL);
+        return error(TLS_FAIL_INTERNAL, "could not mark transport EOF", NULL);
     return lean_io_result_mk_ok(lean_box(0));
 }
 

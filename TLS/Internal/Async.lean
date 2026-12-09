@@ -1,5 +1,6 @@
 import Std.Async.Timer
 import Std.Sync.CancellationContext
+import TLS.Error
 
 namespace TLS.Internal
 
@@ -24,7 +25,7 @@ def awaitReply (reply : Reply α) : Async α :=
   Async.ofPromise (pure reply)
 
 /-- Race an operation that can be explicitly aborted by its caller. -/
-def awaitDeadline (reply : Reply α) (ms : UInt32) (operation : String)
+def awaitDeadline (reply : Reply α) (ms : UInt32) (operation : Operation)
     (cancel : Option Std.CancellationContext := none) : Async α := do
   let timer ← Sleep.mk (Int.ofNat ms.toNat |> Std.Time.Millisecond.Offset.ofInt)
   let completion : Selector (Except IO.Error α) := {
@@ -37,18 +38,20 @@ def awaitDeadline (reply : Reply α) (ms : UInt32) (operation : String)
   }
   let mut options : Array (Selectable (Except IO.Error α)) := #[
     ⟨completion, pure⟩,
-    ⟨timer.selector, fun _ => pure (.error (.userError s!"TLS {operation} timed out"))⟩]
+    ⟨timer.selector, fun _ => pure (.error (Error.timeout operation).toIOError)⟩]
   if let some ctx := cancel then
     options := options.push ⟨ctx.doneSelector, fun _ =>
-      pure (.error (.userError s!"TLS {operation} cancelled"))⟩
+      pure (.error (Error.cancelled operation).toIOError)⟩
   try
     Async.ofExcept (← Selectable.one options)
   finally
     timer.stop
 
 /-- Reject a zero timeout for `operation`. -/
-def validateTimeout (ms : UInt32) (operation : String) : IO Unit :=
-  if ms == 0 then throw (.userError s!"TLS {operation} timeout must be positive") else pure ()
+def validateTimeout (ms : UInt32) (operation : Operation) : IO Unit :=
+  if ms == 0 then
+    throw (Error.invalidArgument s!"{operation.describe} timeout must be positive").toIOError
+  else pure ()
 
 /-- Run a close action, ignoring any error it raises. -/
 def closeQuietly (action : IO Unit) : IO Unit :=

@@ -5,15 +5,35 @@ open Std.Async
 private def check (condition : Bool) (message : String) : Async Unit :=
   unless condition do throw (IO.userError message)
 
-private def expectError (action : Async α) (part : String := "") : Async Unit := do
+/-- Run `action`, which must fail. Use `expectError` when the failure is the library's. -/
+private def expectFailure (action : Async α) : Async Unit := do
+  let found ← try
+    let _ ← action
+    pure false
+  catch _ => pure true
+  check found "expected an I/O error"
+
+/-- Run `action`, which must fail with a `TLS.Error` satisfying `expected`. -/
+private def expectError (action : Async α) (expected : TLS.Error → Bool) : Async Unit := do
   let found ← try
     let _ ← action
     pure false
   catch error =>
-    check (part.isEmpty || (toString error).contains part)
-      s!"expected error containing '{part}', got {error}"
+    match TLS.Error.ofIOError? error with
+    | some tls => check (expected tls) s!"unexpected TLS error: {repr tls}"
+    | none => throw (IO.userError s!"expected a TLS.Error, got: {error}")
     pure true
   check found "expected an I/O error"
+
+-- X509_V_ERR_* codes from OpenSSL's x509_vfy.h.
+private def certHasExpired := 10
+private def unableToGetIssuerCertLocally := 20
+private def hostnameMismatch := 62
+
+/-- Whether an error is a certificate verification failure with the given code. -/
+private def verification (code : Nat) : TLS.Error → Bool
+  | .verification c _ => c == code
+  | _ => false
 
 private def readExactly (recv : UInt64 → Async (Option ByteArray)) (size : Nat) :
     Async ByteArray := do
@@ -39,7 +59,7 @@ private def echo (tls : TLS.Socket) : Async Unit := do
   closeHandshake tls
 
 private def selector (tls : TLS.Socket) : Async Unit := do
-  expectError (tls.recv? 0) "positive"
+  expectError (tls.recv? 0) (· matches .invalidArgument _)
   let timer ← Selector.sleep 25
   let result ← Selectable.one #[
     ⟨tls.recvSelector 3, fun _ => pure false⟩,
@@ -81,9 +101,9 @@ private def selectorBusy (tls : TLS.Socket) : Async Unit := do
   gate₁.resolve ()
   await registered₁
   gate₂.resolve ()
-  expectError (await secondTask) "outstanding receive"
+  expectError (await secondTask) (· == .receiveBusy)
   -- The first selection's receiver must survive that cleanup, so a poll is still busy.
-  expectError (Selectable.tryOne #[⟨tls.recvSelector 3, pure⟩]) "outstanding receive"
+  expectError (Selectable.tryOne #[⟨tls.recvSelector 3, pure⟩]) (· == .receiveBusy)
   tls.send "message!".toUTF8
   check ((← await firstTask) == some "mes".toUTF8) "first selection received wrong data"
   check ((← readExactly tls.recv? 5) == "sage!".toUTF8) "selector dropped its remainder"
@@ -108,19 +128,20 @@ private def rawUpgrade (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig
     tcp.connect addr
     tcp.send "STARTTLS\r\n".toUTF8
     if mode == "denied" then
-      expectError (plaintextReply tcp.recv?) "rejected STARTTLS"
+      let reply ← readExactly tcp.recv? 11
+      check (reply == "550 Denied\n".toUTF8) "expected the STARTTLS denial"
     else
       plaintextReply tcp.recv?
       if mode == "prefix" then
         let alert ← readExactly tcp.recv? 7
-        expectError (TLS.Socket.upgrade tcp config alert) "handshake failed"
+        expectError (TLS.Socket.upgrade tcp config alert) (· matches .protocol .handshake _)
       else if mode == "upgrade-fail" then
         expectError (TLS.Socket.upgrade tcp { config with peer := .dns "other.test" })
-          "hostname mismatch"
+          (verification hostnameMismatch)
       else
         let tls ← TLS.Socket.upgrade tcp config
         try echo tls finally tls.close
-      expectError (tcp.send "plaintext".toUTF8)
+      expectFailure (tcp.send "plaintext".toUTF8)
   finally
     tcp.close
 
@@ -130,8 +151,8 @@ private def managed (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig) :
     conn.send "STARTTLS\r\n".toUTF8
     plaintextReply conn.recv?
     let tls ← conn.upgrade config
-    expectError (conn.send "plaintext".toUTF8) "plaintext mode"
-    expectError (conn.upgrade config) "current phase"
+    expectError (conn.send "plaintext".toUTF8) (· matches .invalidState _)
+    expectError (conn.upgrade config) (· matches .invalidState _)
     echo tls
   finally
     conn.close
@@ -142,16 +163,29 @@ private def handshakeCancellation (addr : Std.Net.SocketAddress) (config : TLS.C
   background (t := AsyncTask) do
     sleep 50
     ctx.cancel .cancel
-  expectError (TLS.Socket.connect addr config (some ctx)) "cancelled"
+  -- Usually the handshake, but a slow connect is cancelled first.
+  expectError (TLS.Socket.connect addr config (some ctx)) (· matches .cancelled _)
+
+/-- Closing a `Connection` while it upgrades raises `closed`, not the handshake's I/O error. -/
+private def closeDuringUpgrade (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig) :
+    Async Unit := do
+  let conn ← TLS.Connection.connect addr
+  try
+    let upgrade ← async (t := AsyncTask) (conn.upgrade config)
+    sleep 50
+    conn.close
+    expectError (await upgrade) (· == .closed)
+  finally
+    conn.close
 
 private def abortPending (tls : TLS.Socket) : Async Unit := do
   let reader ← async (t := AsyncTask) (tls.recv? 1)
   sleep 20
   tls.close
   tls.close
-  expectError (await reader) "closed"
-  expectError (tls.recv? 1) "closed"
-  expectError (tls.send "closed".toUTF8) "closed"
+  expectError (await reader) (· == .closed)
+  expectError (tls.recv? 1) (· == .closed)
+  expectError (tls.send "closed".toUTF8) (· == .closed)
 
 private structure PausableTransport where
   tcp : TCP.Socket.Client
@@ -184,9 +218,9 @@ private def abortWrite (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig
       await transport.started
       let reader ← async (t := AsyncTask) (tls.recv? 1)
       tls.close
-      expectError (await writer) "closed"
-      expectError (await reader) "closed"
-      expectError (transport.tcp.send "closed".toUTF8)
+      expectError (await writer) (· == .closed)
+      expectError (await reader) (· == .closed)
+      expectFailure (transport.tcp.send "closed".toUTF8)
     finally
       tls.close
   finally
@@ -229,7 +263,7 @@ private def Expiry.probe (e : Expiry) : TLS.Internal.ShutdownProbe where
   wait _ _ := do
     e.started.resolve ()
     await e.fire
-    throw (IO.userError "TLS shutdown timed out")
+    throw (TLS.Error.timeout .shutdown).toIOError
   joined := e.joined.resolve ()
   finished := e.finished.resolve ()
 
@@ -278,9 +312,9 @@ private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientCo
         check ((← transport.closes.get) == 1) "expiry did not close the transport"
         transport.gate.resolve (.ok ())
         await transport.left
-        expectError (await first) "timed out"
-        expectError (await second) "timed out"
-        expectError tls.shutdown "timed out"
+        expectError (await first) (· == .timeout .shutdown)
+        expectError (await second) (· == .timeout .shutdown)
+        expectError tls.shutdown (· == .timeout .shutdown)
         check ((← transport.closes.get) == 1) "expected one transport close"
       else
         transport.gate.resolve (.ok ())
@@ -299,6 +333,34 @@ private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientCo
     expiry.fire.resolve ()
     transport.tcp.close
 
+-- Every error round-trips through `IO.Error`, including text fields that contain the tag
+-- marker, separators or newlines, and survives rewrapping as `IO.userError (toString e)`.
+private def samples : List TLS.Error :=
+  [.timeout .connect, .timeout .dnsLookup, .timeout .handshake, .timeout .shutdown,
+   .cancelled .connect, .cancelled .dnsLookup, .cancelled .handshake, .closed, .receiveBusy,
+   .sendQueueFull, .writeClosed, .invalidState "connection is no longer in plaintext mode",
+   .invalidArgument "receive size must be positive", .invalidArgument "",
+   .invalidArgument ": x", .trustStore "could not load certificate authorities: error:1",
+   .noAddresses, .verification 62 "hostname mismatch: error:2", .verification 10 "",
+   .protocol .handshake "", .protocol .read "error:3 [TLS.Error.closed]",
+   .protocol .write "two\nlines]", .peerClosed .handshake, .peerClosed .write,
+   .truncated "", .truncated "a: b", .internal "engine returned an invalid status"]
+
+#guard samples.all fun e => TLS.Error.ofIOError? e.toIOError == some e
+#guard samples.all fun e => TLS.Error.ofIOError? (IO.userError (toString e.toIOError)) == some e
+#guard (TLS.Error.timeout .handshake).toString ==
+  "TLS handshake timed out [TLS.Error.timeout .handshake]"
+
+-- Anything that is not exactly an encoded TLS error decodes to `none`.
+#guard [IO.userError "connection timed out", IO.userError "TLS handshake timed out",
+    IO.Error.timeExpired 60 "TLS handshake timed out", .unexpectedEof,
+    IO.userError "TLS stream is closed [TLS.Error.timeout .handshake]",
+    IO.userError "TLS handshake timed out [TLS.Error.timeout .handshake] ",
+    IO.userError "context: TLS stream is closed [TLS.Error.closed]",
+    IO.userError "TLS handshake failed [TLS.Error.verification x]",
+    IO.userError "TLS handshake timed out [TLS.Error.timeout handshake]"].all
+  (TLS.Error.ofIOError? · |>.isNone)
+
 -- connectHost authenticates its host, so it must not accept a peer it would ignore.
 #guard_msgs (drop info) in
 #check_failure fun (config : TLS.ClientConfig) =>
@@ -311,18 +373,23 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
   | "starttls" | "upgrade-fail" | "prefix" | "denied" => rawUpgrade addr config mode
   | "managed" => managed addr config
   | "cancel" => handshakeCancellation addr config
+  | "close-upgrade" => closeDuringUpgrade addr config
   | "abort-write" => abortWrite addr config
   | "shutdown-shared" => sharedShutdown addr config false
   | "shutdown-shared-timeout" => sharedShutdown addr config true
   | "timeout" =>
-    expectError (TLS.Socket.connect addr { config with handshakeTimeoutMs := 75 }) "timed out"
+    expectError (TLS.Socket.connect addr { config with handshakeTimeoutMs := 75 })
+      (· == .timeout .handshake)
   | "untrusted" =>
     expectError (TLS.Socket.connect addr { config with trust := .system })
+      (verification unableToGetIssuerCertLocally)
+  | "handshake-eof" =>
+    expectError (TLS.Socket.connect addr config) (· matches .protocol .handshake _)
   | "expired" =>
-    expectError (TLS.Socket.connect addr config) "certificate has expired"
+    expectError (TLS.Socket.connect addr config) (verification certHasExpired)
   | "wrong-host" =>
     expectError (TLS.Socket.connect addr { config with peer := .dns "other.test" })
-      "hostname mismatch"
+      (verification hostnameMismatch)
   | _ =>
     -- connectHost takes no peer identity; the server must authenticate as the host.
     let tls ← if mode == "dns" then
@@ -343,10 +410,11 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
         check (data == "final".toUTF8) "shutdown dropped peer application data"
         check (← tls.recv? 1).isNone "expected authenticated EOF"
       | "truncated" =>
-        expectError (tls.recv? 1) "unexpected eof"
+        expectError (tls.recv? 1) (· matches .truncated _)
       | "shutdown-timeout" =>
-        expectError tls.shutdown "timed out"
-        expectError (tls.recv? 1) "timed out"
+        expectError tls.shutdown (· == .timeout .shutdown)
+        -- A failed stream keeps its first error.
+        expectError (tls.recv? 1) (· == .timeout .shutdown)
       | _ => throw (IO.userError s!"unknown test case {mode}")
     finally
       tls.close

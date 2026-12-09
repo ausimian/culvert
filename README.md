@@ -54,12 +54,30 @@ With an existing `Std.Async.TCP.Socket.Client`, call `TLS.Socket.upgrade tcp con
 
 ## Stream behavior
 
-- `recv?` returns up to the requested positive size. Decrypted data can come in smaller chunks. `none` means the peer sent an authenticated `close_notify`. An abrupt TCP EOF raises an I/O error.
-- One receive or receive selection can be outstanding at a time, alongside a write. A second concurrent receive or selection raises an I/O error and leaves the first in place. A `recvSelector` can be reused across selections. If another selector wins, any decrypted bytes remain available for a later receive.
-- `sendAll` queues up to eight calls in submission order and returns when the underlying transport accepts their ciphertext. A full queue raises an I/O error.
+- `recv?` returns up to the requested positive size. Decrypted data can come in smaller chunks. `none` means the peer sent an authenticated `close_notify`. An abrupt TCP EOF raises `TLS.Error.truncated`.
+- One receive or receive selection can be outstanding at a time, alongside a write. A second concurrent receive or selection raises `TLS.Error.receiveBusy` and leaves the first in place. A `recvSelector` can be reused across selections. If another selector wins, any decrypted bytes remain available for a later receive.
+- `sendAll` queues up to eight calls in submission order and returns when the underlying transport accepts their ciphertext. A full queue raises `TLS.Error.sendQueueFull`.
 - `shutdown` sends and waits for `close_notify`, then shuts down the transport’s write side. Concurrent calls share one shutdown, its deadline and its result. A peer can send final application data during shutdown. Read that data concurrently if the protocol permits it, since the stream holds at most one decrypted TLS record. Call `close` when finished.
 - `close` aborts pending I/O and is safe to repeat. Connect, handshake, and shutdown have configurable deadlines. Connect and upgrade also accept an optional `Std.CancellationContext`. Close aborts an outstanding send or receive.
 - The initial release implements client sessions, including use over custom transports. Server-side credentials and TLS accept are follow-on work.
+
+## Errors
+
+Operations run in `IO` and `Async`, so failures are raised as `IO.Error`. Failures raised by the library itself carry a `TLS.Error`. Recover it with `TLS.Error.ofIOError?` and match on it instead of on the message text.
+
+```lean
+def describe (error : IO.Error) : String :=
+  match TLS.Error.ofIOError? error with
+  | some (.timeout op) => s!"{op.describe} timed out"
+  | some (.verification code _) => s!"certificate rejected (X509_V_ERR {code})"
+  | some .closed => "closed"
+  | some other => other.message
+  | none => s!"transport error: {error}"
+```
+
+The kinds are `timeout` and `cancelled` (with the operation: connect, DNS lookup, handshake or shutdown), `closed`, `receiveBusy`, `sendQueueFull`, `writeClosed`, `invalidState` for a `Connection` in the wrong phase, `invalidArgument`, `trustStore`, `noAddresses`, `verification` (with OpenSSL’s `X509_V_ERR_*` code), `protocol`, `peerClosed`, `truncated` and `internal`. The constructors’ documentation says when each is raised. OpenSSL’s error text is kept in the `detail` field where there is one.
+
+The error is an `IO.userError` whose text is the human-readable message followed by a tag, as in `TLS handshake timed out [TLS.Error.timeout .handshake]`. `ofIOError?` accepts only the exact text that `TLS.Error.toIOError` produces, so it still works after an error is rewrapped as `IO.userError (toString error)`. Errors from the transport, such as a refused or reset TCP connection, are passed through unchanged and decode to `none`. A failed stream keeps its first error: a receive after a shutdown timeout raises `timeout .shutdown`, and one after a transport failure raises that transport error.
 
 ## Test
 

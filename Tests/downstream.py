@@ -35,9 +35,20 @@ def main : IO Unit := do
     socket.close
     pure false
   catch err =>
-    pure ((toString err).contains "certificate identity" && (← closed.get))
+    match TLS.Error.ofIOError? err with
+    | some (.invalidArgument _) => closed.get
+    | _ => pure false
   unless verified do
     throw (IO.userError "expected native certificate identity rejection and transport cleanup")
+  let missing ← try
+    let socket ← (TLS.Stream.upgrade closed
+      { peer := .dns "localhost", trust := .pemFile "/nonexistent/tls-stream-ca.pem" }).block
+    socket.close
+    pure false
+  catch err =>
+    pure (TLS.Error.ofIOError? err matches some (.trustStore _))
+  unless missing do
+    throw (IO.userError "expected a trust store error for a missing CA file")
 
 #eval main
 """)

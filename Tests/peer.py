@@ -101,8 +101,19 @@ def serve(listener, ctx, mode, names):
     raw, _ = listener.accept()
     with raw:
         raw.settimeout(8)
-        if mode in {"timeout", "cancel"}:
+        if mode in {"timeout", "cancel", "close-upgrade"}:
             while raw.recv(16384):
+                pass
+            return
+        if mode == "handshake-eof":
+            # Read the whole ClientHello record so the close sends FIN, not RST.
+            header = read_exactly(raw, 5)
+            read_exactly(raw, int.from_bytes(header[3:5], "big"))
+            raw.shutdown(socket.SHUT_WR)
+            try:
+                while raw.recv(16384):
+                    pass
+            except ConnectionResetError:
                 pass
             return
         if mode in {"starttls", "managed", "upgrade-fail", "prefix", "denied"}:
@@ -199,9 +210,9 @@ def run_case(executable, directory, mode):
 CASES = [
     "echo", "ip", "dns", "tls12", "fragment", "duplex", "selector",
     "selector-busy", "starttls", "managed", "denied", "upgrade-fail", "prefix",
-    "wrong-host", "untrusted", "expired", "truncated", "timeout", "cancel",
-    "abort", "abort-write", "final-data", "shutdown-timeout", "shutdown-shared",
-    "shutdown-shared-timeout",
+    "wrong-host", "untrusted", "expired", "handshake-eof", "truncated", "timeout",
+    "cancel", "close-upgrade", "abort", "abort-write", "final-data", "shutdown-timeout",
+    "shutdown-shared", "shutdown-shared-timeout",
 ]
 
 
