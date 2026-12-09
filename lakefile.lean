@@ -139,3 +139,28 @@ target engineTest pkg : System.FilePath := do
       compileExe exe (#[main.toString, shim.toString] ++ traceArgs ++
         #[s!"-L{leanLib}", s!"-Wl,-rpath,{leanLib}", "-lleanshared"])
     return art.path
+
+/--
+Build the library and test binaries, run the loopback suite and the engine
+test, then check the library from a separate downstream package. Arguments
+after `lake test --` select loopback cases by name, as in `Tests/peer.py`.
+-/
+@[test_driver]
+script test (args) do
+  let pkg ← getRootPackage
+  let dir ← IO.FS.realPath pkg.dir
+  let lake := (← getLake).toString
+  let run (cmd : String) (args : Array String) : IO UInt32 := do
+    let child ← IO.Process.spawn { cmd, args, cwd := dir }
+    child.wait
+  let code ← run lake #["build", "TLS", "tls-tests", "engineTest"]
+  if code != 0 then return code
+  let bin ← IO.FS.realPath pkg.binDir
+  let steps : Array (String × Array String) := #[
+    (lake, #["env", "python3", "Tests/peer.py",
+      "--engine", (bin / "tls-engine-test").toString, (bin / "tls-tests").toString] ++ args),
+    ("python3", #["Tests/downstream.py"])]
+  for (cmd, args) in steps do
+    let code ← run cmd args
+    if code != 0 then return code
+  return 0

@@ -35,9 +35,7 @@ jobs:
         with:
           auto-config: 'false'
           use-github-cache: 'false'
-      - run: lake build TLS tls-tests engineTest
+      - run: lake test
         env:
           TLS_STREAM_WERROR: '1'
           TLS_TEST_SANITIZE: '1'
-      - run: lake env python3 Tests/peer.py --engine .lake/build/bin/tls-engine-test .lake/build/bin/tls-tests
-      - run: python3 Tests/downstream.py

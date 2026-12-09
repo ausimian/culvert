@@ -43,6 +43,8 @@ def main : IO Unit := do
 """)
         env = os.environ.copy()
         env.pop("LEAN_PATH", None)
+        # Build the shim as a consumer would, even when called from a strict build.
+        env.pop("TLS_STREAM_WERROR", None)
         subprocess.run(["lake", "build", "smoke"], check=True, cwd=directory, env=env)
         subprocess.run(["lake", "exe", "smoke"], check=True, cwd=directory, env=env)
     print("passed downstream elaboration and executable", flush=True)

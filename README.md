@@ -64,9 +64,9 @@ With an existing `Std.Async.TCP.Socket.Client`, call `TLS.Socket.upgrade tcp con
 ## Test
 
 ```sh
-TLS_STREAM_WERROR=1 lake build TLS tls-tests engineTest
-lake env python3 Tests/peer.py --engine .lake/build/bin/tls-engine-test .lake/build/bin/tls-tests
-python3 Tests/downstream.py
+lake test
 ```
 
-The loopback suite generates disposable certificates. It tests TLS 1.2 and 1.3, authentication, fragmented records, full-duplex transfer, direct and upgraded sockets, selectors, deadlines, and cleanup. It also runs the `engineTest` target, which drives two OpenSSL endpoints over memory BIOs. Lake builds that native test with the library’s OpenSSL flags. Set `TLS_TEST_SANITIZE=1` when building it to enable AddressSanitizer and UndefinedBehaviorSanitizer. The downstream test builds a separate Lake package and invokes the shim both during elaboration and in a native executable.
+The test driver builds the library, `tls-tests`, and `engineTest`, then runs the loopback suite and the downstream test. To run selected loopback cases, name them after `--`, as in `lake test -- echo tls12`. The `engine` case runs the in-memory engine test. CI runs `TLS_STREAM_WERROR=1 TLS_TEST_SANITIZE=1 lake test`.
+
+The loopback suite generates disposable certificates. It tests TLS 1.2 and 1.3, authentication, fragmented records, full-duplex transfer, direct and upgraded sockets, selectors, deadlines, and cleanup. It also runs the `engineTest` target, which drives two OpenSSL endpoints over memory BIOs. Lake builds that native test with the library’s OpenSSL flags. Set `TLS_TEST_SANITIZE=1` to build it with AddressSanitizer and UndefinedBehaviorSanitizer. The downstream test builds a separate Lake package and invokes the shim both during elaboration and in a native executable. It builds the shim without `TLS_STREAM_WERROR`, as a dependent would.
