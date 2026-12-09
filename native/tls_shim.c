@@ -232,14 +232,20 @@ lean_obj_res tls_stream_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t
 lean_obj_res tls_stream_drain(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
-    unsigned char bytes[RECORD_SIZE];
-    if (!BIO_ctrl_pending(session->network))
+    size_t pending = BIO_ctrl_pending(session->network);
+    if (pending == 0)
         return lean_io_result_mk_ok(byte_array(NULL, 0));
+
+    /* Ciphertext can exceed the plaintext record size. Drain the bounded BIO in one batch. */
+    lean_object *bytes = lean_alloc_sarray(1, 0, pending);
     size_t count;
     ERR_clear_error();
-    if (!BIO_read_ex(session->network, bytes, sizeof(bytes), &count))
+    if (!BIO_read_ex(session->network, lean_sarray_cptr(bytes), pending, &count)) {
+        lean_dec(bytes);
         return error("could not drain ciphertext", NULL);
-    return lean_io_result_mk_ok(byte_array(bytes, count));
+    }
+    lean_sarray_set_size(bytes, count);
+    return lean_io_result_mk_ok(bytes);
 }
 
 lean_obj_res tls_stream_end_input(b_lean_obj_arg handle)

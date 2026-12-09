@@ -31,15 +31,17 @@ static lean_object *array(const unsigned char *data, size_t size)
     return out;
 }
 
-static void client_to_server(lean_object *client, BIO *network)
+static size_t client_to_server(lean_object *client, BIO *network)
 {
+    size_t drains = 0;
     for (;;) {
         lean_object *bytes = take(tls_stream_drain(client));
         size_t size = lean_sarray_size(bytes);
         if (size == 0) {
             lean_dec(bytes);
-            return;
+            return drains;
         }
+        ++drains;
         for (size_t offset = 0; offset < size;) {
             size_t count = size - offset;
             if (count > 17)
@@ -90,14 +92,14 @@ static void handshake(lean_object *client, SSL *server, BIO *network)
 
 static void round_trip(lean_object *client, SSL *server, BIO *network)
 {
-    const unsigned char payload[] = "memory BIO";
+    const unsigned char payload[16384] = "memory BIO";
     lean_object *bytes = array(payload, sizeof(payload));
     lean_object *step = take(tls_stream_write(client, bytes, 0));
     assert(lean_unbox(lean_ctor_get(step, 0)) == TLS_DONE);
     assert(lean_unbox(lean_ctor_get(step, 1)) == sizeof(payload));
     lean_dec(step);
     lean_dec(bytes);
-    client_to_server(client, network);
+    assert(client_to_server(client, network) == 1);
 
     size_t count;
     unsigned char received[sizeof(payload)];
