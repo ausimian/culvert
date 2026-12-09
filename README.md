@@ -40,7 +40,7 @@ def exchange (address : Std.Net.SocketAddress) (payload : ByteArray) :
     tls.close
 ```
 
-The transport address and certificate identity are independent. Use `.dns` for DNS identity and SNI, or `.ip` for an IP subject alternative name. `TLS.Socket.connectHost` resolves the address and uses the original hostname for both DNS identity and SNI. The default trust store is OpenSSL’s CA file and directory, including `SSL_CERT_FILE` and `SSL_CERT_DIR` if set. Use `.pemFile` for an application-specific CA bundle. TLS 1.2 is the minimum version.
+The transport address and certificate identity are independent. Use `.dns` for DNS identity and SNI, or `.ip` for an IP subject alternative name. `TLS.Socket.connectHost host port settings` resolves the address and uses the original hostname for both DNS identity and SNI. It takes a `TLS.ClientSettings`, which holds the trust store and timeouts but no peer identity, so `TLS.Socket.connectHost "example.org" 443` needs no further configuration. To reuse a `TLS.ClientConfig`, pass `config.toClientSettings`. The default trust store is OpenSSL’s CA file and directory, including `SSL_CERT_FILE` and `SSL_CERT_DIR` if set. Use `.pemFile` for an application-specific CA bundle. TLS 1.2 is the minimum version.
 
 The client reuses OpenSSL contexts for regular CA bundles. System trust uses the cache when OpenSSL loads a CA bundle file. New connections pick up bundle replacements and changes to file metadata. Replace bundles atomically to ensure that updates are detected on filesystems with coarse timestamp resolution. For a system CA directory, rebuild its hashed entries when updating certificates so that directory metadata changes and new connections reload the store.
 

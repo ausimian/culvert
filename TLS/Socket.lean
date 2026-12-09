@@ -41,9 +41,13 @@ def connect (addr : Std.Net.SocketAddress) (config : ClientConfig)
   upgrade tcp config ByteArray.empty cancel
 
 /-- Resolve a hostname and try its TCP addresses within one connect deadline.
-The original hostname determines certificate verification and SNI. -/
-def connectHost (host : String) (port : UInt16) (config : ClientConfig)
+The server must authenticate as `host`, which is also sent via SNI, so `settings`
+carries no peer identity. To reuse a `ClientConfig`, pass `config.toClientSettings`.
+An update such as `{ config with trust := .system }` here also builds `ClientSettings`,
+so it likewise ignores `config.peer`. -/
+def connectHost (host : String) (port : UInt16) (settings : ClientSettings := {})
     (cancel : Option Std.CancellationContext := none) : Async Socket := do
+  let config : ClientConfig := { settings with peer := .dns host }
   Internal.validateTimeout config.connectTimeoutMs "connect"
   if let some ctx := cancel then
     if ← ctx.isCancelled then throw (.userError "TLS connect cancelled")
@@ -66,7 +70,7 @@ def connectHost (host : String) (port : UInt16) (config : ClientConfig)
       last := error
       pure none
     if let some tcp := tcp then
-      return ← upgrade tcp { config with peer := .dns host } ByteArray.empty cancel
+      return ← upgrade tcp config ByteArray.empty cancel
   throw last
 
 end Socket
