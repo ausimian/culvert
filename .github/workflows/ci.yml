@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 # A new push to a pull request cancels its older runs. Other runs get their own
-# group, so every main commit is tested and can seed the cache.
+# group, so every main commit is tested.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -45,42 +45,17 @@ jobs:
           openssl_prefix="$(brew --prefix openssl@3)"
           echo "PKG_CONFIG_PATH=$openssl_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "$openssl_prefix/bin" >> "$GITHUB_PATH"
-      # lean-action saves its cache before the steps below build anything, and
-      # keys it only on the OS, toolchain, manifest and commit. Lake does not
-      # trace the C compiler, SDK or OpenSSL headers, nor every link argument
-      # in lakefile.lean, so the cache below keys on those too. A change to
-      # any of them starts from a clean build.
+      # lean-action always reinstalls elan, then downloads the toolchain named
+      # in lean-toolchain unless it is already under ~/.elan. The toolchain
+      # depends only on this key, so a cache hit cannot hide a build problem.
+      # The project itself is always built from scratch.
+      - uses: actions/cache@v5
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
       - uses: leanprover/lean-action@v1
         with:
           auto-config: 'false'
           use-github-cache: 'false'
-      - name: Fingerprint the native toolchain
-        id: native
-        shell: bash
-        # Probe in the current shell so that any failure fails the step. On
-        # Debian, every installed package version covers GCC, binutils, libc
-        # and OpenSSL.
-        run: |
-          fingerprint="$RUNNER_TEMP/native-toolchain.txt"
-          {
-            cc --version
-            pkg-config --modversion 'openssl >= 3.5'
-            pkg-config --cflags --libs --static 'openssl >= 3.5'
-            if command -v dpkg-query > /dev/null; then
-              dpkg-query -W
-            fi
-            if command -v xcrun > /dev/null; then
-              xcrun --show-sdk-path
-              xcrun --show-sdk-build-version
-            fi
-          } > "$fingerprint"
-          cat "$fingerprint"
-          hash="$(openssl dgst -sha256 -r "$fingerprint" | cut -d ' ' -f 1)"
-          echo "hash=$hash" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v5
-        with:
-          path: .lake
-          key: lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.lean') }}-${{ steps.native.outputs.hash }}-${{ github.sha }}
-          restore-keys: lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.lean') }}-${{ steps.native.outputs.hash }}-
       - run: lake test
       - run: lake lint TLS TLS.Http
