@@ -45,14 +45,6 @@ jobs:
           openssl_prefix="$(brew --prefix openssl@3)"
           echo "PKG_CONFIG_PATH=$openssl_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "$openssl_prefix/bin" >> "$GITHUB_PATH"
-      # lean-action always reinstalls elan, then downloads the toolchain named
-      # in lean-toolchain unless it is already under ~/.elan. The toolchain
-      # depends only on this key, so a cache hit cannot hide a build problem.
-      # The project itself is always built from scratch.
-      - uses: actions/cache@v5
-        with:
-          path: ~/.elan
-          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
       - uses: leanprover/lean-action@v1
         with:
           auto-config: 'false'
