@@ -23,6 +23,7 @@ through the underlying transport. Up to eight calls may be queued at once. -/
 def sendAll (stream : Stream α) (data : Array ByteArray) : Async Unit :=
   stream.session.sendAll data
 
+/-- Send one buffer. Equivalent to `sendAll #[data]`. -/
 def send (stream : Stream α) (data : ByteArray) : Async Unit :=
   stream.sendAll #[data]
 

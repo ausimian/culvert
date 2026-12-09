@@ -5,6 +5,7 @@ namespace TLS
 
 open Std.Async
 
+/-- A TLS client stream over a TCP socket. -/
 abbrev Socket := Stream TCP.Socket.Client
 
 namespace Socket
@@ -15,6 +16,8 @@ def upgrade (tcp : TCP.Socket.Client) (config : ClientConfig)
     (cancel : Option Std.CancellationContext := none) : Async Socket :=
   Stream.upgrade tcp config initialCiphertext cancel
 
+/-- Open a plain TCP connection to `addr` within `timeout` milliseconds, which must be
+positive. The socket is closed if the connection fails, times out, or is cancelled. -/
 def connectTCP (addr : Std.Net.SocketAddress) (timeout : UInt32)
     (cancel : Option Std.CancellationContext := none) : Async TCP.Socket.Client := do
   Internal.validateTimeout timeout "connect"
@@ -29,6 +32,7 @@ def connectTCP (addr : Std.Net.SocketAddress) (timeout : UInt32)
   catch error =>
     Internal.closeQuietly tcp.close
     throw error
+
 /-- Connect to an address and authenticate the identity in the client config. -/
 def connect (addr : Std.Net.SocketAddress) (config : ClientConfig)
     (cancel : Option Std.CancellationContext := none) : Async Socket := do
