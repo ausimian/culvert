@@ -1,0 +1,91 @@
+import TLS.Socket
+
+namespace TLS
+
+open Std.Async
+
+private inductive Phase where
+  | plain (active : Nat)
+  | upgrading
+  | secure (socket : Socket)
+  | closed
+
+/-- A managed TCP connection for applications negotiating STARTTLS. The raw socket
+is private, and plain operations cannot start once upgrade takes ownership. -/
+structure Connection where
+  private mk ::
+  private tcp : TCP.Socket.Client
+  private phase : Std.Mutex Phase
+
+namespace Connection
+
+private def atomic (s : Connection) (action : Std.AtomicT Phase IO α) : IO α :=
+  s.phase.atomically action
+
+def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
+    (cancel : Option Std.CancellationContext := none) : Async Connection := do
+  let tcp ← Socket.connectTCP addr timeoutMs cancel
+  return ⟨tcp, ← Std.Mutex.new (.plain 0)⟩
+
+private def withPlain (s : Connection) (action : Async α) : Async α := do
+  let enter : IO Unit := s.atomic do
+    match ← get with
+    | .plain active => set (Phase.plain (active + 1))
+    | _ => throw (.userError "TLS connection is no longer in plaintext mode")
+  enter
+  try
+    action
+  finally
+    let leave : IO Unit := s.atomic do
+      if let .plain active ← get then set (Phase.plain (active - 1))
+    leave
+
+def recv? (s : Connection) (size : UInt64) : Async (Option ByteArray) :=
+  s.withPlain (s.tcp.recv? size)
+
+def sendAll (s : Connection) (data : Array ByteArray) : Async Unit :=
+  s.withPlain (s.tcp.sendAll data)
+
+def send (s : Connection) (data : ByteArray) : Async Unit := s.sendAll #[data]
+
+/-- Upgrade once plaintext operations have quiesced. On an active plaintext
+operation, the attempt is rejected before ownership changes. -/
+def upgrade (s : Connection) (config : ClientConfig)
+    (initialCiphertext : ByteArray := ByteArray.empty)
+    (cancel : Option Std.CancellationContext := none) : Async Socket := do
+  let beginUpgrade : IO Unit := s.atomic do
+    match ← get with
+    | .plain 0 => set Phase.upgrading
+    | .plain _ => throw (.userError "TLS upgrade requires quiescent plaintext I/O")
+    | _ => throw (.userError "TLS connection cannot be upgraded in its current phase")
+  beginUpgrade
+  let socket ← try
+    Socket.upgrade s.tcp config initialCiphertext cancel
+  catch error =>
+    let markClosed : IO Unit := s.atomic (set Phase.closed)
+    markClosed
+    throw error
+  let commit : IO Bool := s.atomic do
+    if let .upgrading ← get then
+      set (Phase.secure socket)
+      return true
+    return false
+  let committed ← commit
+  unless committed do
+    Internal.closeQuietly socket.close
+    throw (.userError "TLS connection closed during upgrade")
+  return socket
+
+/-- Close the current plaintext or TLS connection, interrupting pending I/O. -/
+def close (s : Connection) : IO Unit := do
+  let phase ← s.atomic do
+    let st ← get
+    set Phase.closed
+    return st
+  match phase with
+  | .closed => pure ()
+  | .secure socket => socket.close
+  | .plain _ | .upgrading => s.tcp.close
+
+end Connection
+end TLS

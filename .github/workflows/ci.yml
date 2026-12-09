@@ -1,0 +1,42 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            container: debian:trixie
+          - runner: macos-latest
+            container: ''
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y build-essential ca-certificates curl git libssl-dev openssl pkg-config python3 zstd
+      - uses: actions/checkout@v5
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkgconf openssl@3
+          openssl_prefix="$(brew --prefix openssl@3)"
+          echo "PKG_CONFIG_PATH=$openssl_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$openssl_prefix/bin" >> "$GITHUB_PATH"
+      - uses: leanprover/lean-action@v1
+        with:
+          auto-config: 'false'
+          use-github-cache: 'false'
+      - run: lake build TLS tls-tests
+      - run: lake env python3 Tests/peer.py .lake/build/bin/tls-tests
+        env:
+          TLS_TEST_SANITIZE: '1'
+      - run: python3 Tests/downstream.py

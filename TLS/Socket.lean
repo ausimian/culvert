@@ -1,0 +1,68 @@
+import TLS.Stream
+import Std.Async.DNS
+
+namespace TLS
+
+open Std.Async
+
+abbrev Socket := Stream TCP.Socket.Client
+
+namespace Socket
+
+/-- Upgrade TCP after the application finishes its plaintext negotiation. -/
+def upgrade (tcp : TCP.Socket.Client) (config : ClientConfig)
+    (initialCiphertext : ByteArray := ByteArray.empty)
+    (cancel : Option Std.CancellationContext := none) : Async Socket :=
+  Stream.upgrade tcp config initialCiphertext cancel
+
+def connectTCP (addr : Std.Net.SocketAddress) (timeout : UInt32)
+    (cancel : Option Std.CancellationContext := none) : Async TCP.Socket.Client := do
+  Internal.validateTimeout timeout "connect"
+  if let some ctx := cancel then
+    if ← ctx.isCancelled then throw (.userError "TLS connect cancelled")
+  let tcp ← TCP.Socket.Client.mk
+  try
+    let reply ← IO.Promise.new
+    Internal.fork (Internal.complete (tcp.connect addr) reply)
+    Internal.awaitDeadline reply timeout "connect" cancel
+    return tcp
+  catch error =>
+    Internal.closeQuietly tcp.close
+    throw error
+/-- Connect to an address and authenticate the identity in the client config. -/
+def connect (addr : Std.Net.SocketAddress) (config : ClientConfig)
+    (cancel : Option Std.CancellationContext := none) : Async Socket := do
+  let tcp ← connectTCP addr config.connectTimeoutMs cancel
+  upgrade tcp config ByteArray.empty cancel
+
+/-- Resolve a hostname and try its TCP addresses within one connect deadline.
+The original hostname determines certificate verification and SNI. -/
+def connectHost (host : String) (port : UInt16) (config : ClientConfig)
+    (cancel : Option Std.CancellationContext := none) : Async Socket := do
+  Internal.validateTimeout config.connectTimeoutMs "connect"
+  if let some ctx := cancel then
+    if ← ctx.isCancelled then throw (.userError "TLS connect cancelled")
+  let deadline := (← IO.monoMsNow) + config.connectTimeoutMs.toNat
+  let reply ← IO.Promise.new
+  Internal.fork (Internal.complete (DNS.getAddrInfo host (toString port)) reply)
+  let addresses ← Internal.awaitDeadline reply config.connectTimeoutMs "DNS lookup" cancel
+  let mut last := IO.userError "TLS DNS lookup returned no addresses"
+  for ip in addresses do
+    let remaining := deadline - (← IO.monoMsNow)
+    if remaining == 0 then throw (.userError "TLS connect timed out")
+    if let some ctx := cancel then
+      if ← ctx.isCancelled then throw (.userError "TLS connect cancelled")
+    let addr := match ip with
+      | .v4 ip => Std.Net.SocketAddress.v4 ⟨ip, port⟩
+      | .v6 ip => Std.Net.SocketAddress.v6 ⟨ip, port⟩
+    let tcp ← try
+      pure (some (← connectTCP addr remaining.toUInt32 cancel))
+    catch error =>
+      last := error
+      pure none
+    if let some tcp := tcp then
+      return ← upgrade tcp { config with peer := .dns host } ByteArray.empty cancel
+  throw last
+
+end Socket
+end TLS
