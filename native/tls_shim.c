@@ -70,7 +70,7 @@ static void append(char *message, size_t size, size_t *used, const char *part)
 
 /* Raise a failure of `kind`, and drain the OpenSSL error queue into its details. A failed
    SSL operation is reclassified as a verification failure or a truncation when OpenSSL
-   reports one. */
+   reports one, and a trust-store failure as internal when OpenSSL could not allocate. */
 static lean_obj_res error(enum tls_failure kind, const char *summary, SSL *ssl)
 {
     char message[1024];
@@ -90,6 +90,11 @@ static lean_obj_res error(enum tls_failure kind, const char *summary, SSL *ssl)
         if (kind == TLS_FAIL_PROTOCOL && ERR_GET_LIB(queued) == ERR_LIB_SSL &&
             ERR_GET_REASON(queued) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
             kind = TLS_FAIL_TRUNCATED;
+        /* OpenSSL before 3.6 does not report a failed realloc, so that stays a trust failure. */
+        if (kind == TLS_FAIL_TRUST &&
+            (ERR_SYSTEM_ERROR(queued) ? ERR_GET_REASON(queued) == ENOMEM
+                                      : ERR_GET_REASON(queued) == ERR_R_MALLOC_FAILURE))
+            kind = TLS_FAIL_INTERNAL;
         char detail[256];
         ERR_error_string_n(queued, detail, sizeof(detail));
         append(message, sizeof(message), &used, detail);
@@ -196,7 +201,11 @@ static SSL_CTX *new_client_context(const char *path, struct failure *failure)
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
     SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    *failure = (struct failure){TLS_FAIL_TRUST, "could not load certificate authorities"};
+    /* OpenSSL accepts missing or malformed defaults, so the system store fails to load only
+       when an allocation fails. A tolerated failure above may have left an error queued. */
+    *failure = (struct failure){*path ? TLS_FAIL_TRUST : TLS_FAIL_INTERNAL,
+                                "could not load certificate authorities"};
+    ERR_clear_error();
     if (*path ? SSL_CTX_load_verify_locations(ctx, path, NULL) : SSL_CTX_set_default_verify_paths(ctx))
         return ctx;
 fail:
