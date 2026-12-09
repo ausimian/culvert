@@ -473,18 +473,24 @@ def Session.shutdown (s : Session α) : Async Unit := do
     let st ← get
     if let some error := st.terminal then throw error
     if st.writeClosed then return none
-    if let some reply := st.shutdown then return some (reply, false)
+    if let some reply := st.shutdown then return some (reply, none)
     let reply ← IO.Promise.new
+    let deadline := (← IO.monoMsNow) + s.shutdownTimeout.toNat
     set { st with shutdown := some reply, revision := st.revision + 1 }
-    return some (reply, true)
-  let some (reply, first) := pending | return
-  if first then
+    return some (reply, some deadline)
+  let some (reply, deadline?) := pending | return
+  if let some deadline := deadline? then
     -- One deadline per shutdown. Timeout aborts only while the shutdown is pending, which
     -- `finishShutdown` ends under the same lock, so success and timeout cannot both win.
     let expire (error : IO.Error) : IO Unit :=
       closeQuietly (s.abort error (guard := (·.shutdown.isSome)))
+    -- The deadline is fixed when the shutdown is installed, so a watchdog that starts late
+    -- waits only for the time left rather than a fresh full timeout.
     let watchdog : Async Unit := do
-      try awaitDeadline reply s.shutdownTimeout "shutdown"
+      let remaining := deadline - (← IO.monoMsNow)
+      try
+        if remaining == 0 then throw (.userError "TLS shutdown timed out")
+        awaitDeadline reply remaining.toUInt32 "shutdown"
       catch error => expire error
     try fork watchdog
     catch error =>
