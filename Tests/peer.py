@@ -50,9 +50,17 @@ def run_engine(engine, directory):
     rotating_ca.write_bytes((directory / "ca.pem").read_bytes())
     openssl(directory, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
             "-subj", "/CN=another test CA", "-keyout", "other-ca.key", "-out", "other-ca.pem")
+    # A bundle of several CAs, ending with the server's.
+    bundle = bytearray()
+    for i in range(6):
+        openssl(directory, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-days", "2", "-subj", f"/CN=bundle test CA {i}",
+                "-keyout", f"bundle-{i}.key", "-out", f"bundle-{i}.pem")
+        bundle += (directory / f"bundle-{i}.pem").read_bytes()
+    (directory / "bundle.pem").write_bytes(bundle + (directory / "ca.pem").read_bytes())
     subprocess.run([engine, rotating_ca, directory / "server.pem",
-                    directory / "server.key", directory / "other-ca.pem"],
-                   check=True, timeout=10,
+                    directory / "server.key", directory / "other-ca.pem", directory / "bundle.pem"],
+                   check=True, timeout=120,
                    env={**os.environ, "SSL_CERT_FILE": str(rotating_ca), "SSL_CERT_DIR": ""})
     print("passed in-memory engine", flush=True)
 

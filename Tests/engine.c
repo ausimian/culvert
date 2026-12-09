@@ -1,4 +1,9 @@
 /* Drive the real client shim and an OpenSSL server entirely in memory. */
+/* Expose setenv and chmod under -std=c11. */
+#if defined(__linux__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "../native/tls_shim.h"
 
 #include <assert.h>
@@ -7,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 extern void lean_initialize_runtime_module(void);
 
@@ -39,6 +46,9 @@ static void *test_malloc(size_t size, const char *file, int line)
     return fail_allocation() ? NULL : malloc(size);
 }
 
+/* Whether the allocation that failed was a realloc. */
+static int realloc_failed;
+
 static void *test_realloc(void *data, size_t size, const char *file, int line)
 {
     (void)file;
@@ -47,7 +57,11 @@ static void *test_realloc(void *data, size_t size, const char *file, int line)
         free(data);
         return NULL;
     }
-    return fail_allocation() ? NULL : realloc(data, size);
+    if (fail_allocation()) {
+        realloc_failed = 1;
+        return NULL;
+    }
+    return realloc(data, size);
 }
 
 static void test_free(void *data, const char *file, int line)
@@ -239,9 +253,77 @@ static void allocation_failures(lean_object *identity, uint8_t is_ip, lean_objec
     }
 }
 
+/* Replace the file at `path` with `size` bytes of `data`. The new inode misses the cache. */
+static void write_file(const char *path, const void *data, size_t size)
+{
+    char temporary[4096];
+    assert(snprintf(temporary, sizeof(temporary), "%s.new", path) < (int)sizeof(temporary));
+    FILE *file = fopen(temporary, "wb");
+    assert(file && fwrite(data, 1, size, file) == size && fclose(file) == 0);
+    assert(rename(temporary, path) == 0);
+}
+
+/* Fail each OpenSSL allocation in turn while loading `bundle` from a cold cache, through
+   `trust`: the bundle's path, or the system store when SSL_CERT_FILE names the bundle. A
+   failure is internal, except that OpenSSL before 3.6 does not report a failed realloc, which
+   then leaves a PEM bundle's failure as trustStore. A failed load is not cached, so the next
+   session trusts the server. */
+static void trust_allocation_failures(lean_object *host, lean_object *trust, const char *bundle,
+                                      SSL_CTX *server)
+{
+    FILE *file = fopen(bundle, "rb");
+    static char contents[65536];
+    size_t size = file ? fread(contents, 1, sizeof(contents), file) : 0;
+    assert(file && size > 0 && size < sizeof(contents) && fclose(file) == 0);
+    int silent_realloc = OpenSSL_version_num() < 0x30600000L && lean_string_size(trust) > 1;
+    for (long n = 0;; ++n) {
+        assert(n < 100000);
+        write_file(bundle, contents, size);
+        countdown = n;
+        realloc_failed = 0;
+        lean_object *result = tls_stream_create(host, 0, trust);
+        int failed = countdown < 0;
+        countdown = -1;
+        /* OpenSSL survives some failed allocations. */
+        if (lean_io_result_is_ok(result)) {
+            lean_object *client = take(result);
+            lean_dec(take(tls_stream_dispose(client)));
+            lean_dec(client);
+        } else {
+            enum tls_failure kind = failure_kind(result);
+            assert(failed && (kind == TLS_FAIL_INTERNAL ||
+                              (silent_realloc && realloc_failed && kind == TLS_FAIL_TRUST)));
+            lean_dec(result);
+            exchange(take(tls_stream_create(host, 0, trust)), server, 1);
+        }
+        if (!failed)
+            return;
+    }
+}
+
+/* A bad bundle is a trust-store failure. As the system store it is accepted, as OpenSSL
+   accepts it, but not cached. */
+static void bad_bundle(lean_object *host, lean_object *system, const char *path)
+{
+    lean_object *trust = lean_mk_string(path);
+    lean_object *result = tls_stream_create(host, 0, trust);
+    assert(failure_kind(result) == TLS_FAIL_TRUST);
+    lean_dec(result);
+    lean_dec(trust);
+
+    assert(setenv("SSL_CERT_FILE", path, 1) == 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned before = system_loads;
+        lean_object *client = take(tls_stream_create(host, 0, system));
+        assert(system_loads == before + 1);
+        lean_dec(take(tls_stream_dispose(client)));
+        lean_dec(client);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 5);
+    assert(argc == 6);
     /* This must precede OpenSSL's first allocation. */
     assert(CRYPTO_set_mem_functions(test_malloc, test_realloc, test_free) == 1);
     lean_initialize_runtime_module();
@@ -272,12 +354,46 @@ int main(int argc, char **argv)
 
     assert(remove(argv[1]) == 0);
     lean_object *missing = tls_stream_create(host, 0, ca);
-    assert(lean_io_result_is_error(missing));
+    assert(failure_kind(missing) == TLS_FAIL_TRUST);
     lean_dec(missing);
     assert(rename(argv[4], argv[1]) == 0);
     exchange(take(tls_stream_create(host, 0, ca)), ctx, 0);
     exchange(take(tls_stream_create(host, 0, system)), ctx, 0);
     assert(system_loads == 2);
+
+    /* Load a bundle through a path, then as the system store with a CA directory. */
+    const char *bundle_path = argv[5];
+    lean_object *bundle = lean_mk_string(bundle_path);
+    trust_allocation_failures(host, bundle, bundle_path, ctx);
+    lean_dec(bundle);
+    char directory[4096];
+    const char *slash = strrchr(bundle_path, '/');
+    assert(slash && (size_t)(slash - bundle_path) < sizeof(directory));
+    memcpy(directory, bundle_path, (size_t)(slash - bundle_path));
+    directory[slash - bundle_path] = '\0';
+    assert(setenv("SSL_CERT_FILE", bundle_path, 1) == 0 && setenv("SSL_CERT_DIR", directory, 1) == 0);
+    trust_allocation_failures(host, system, bundle_path, ctx);
+
+    static const char *const bad[] = {
+        "",
+        "not a certificate\n",
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\nMIIB\n",
+    };
+    char bad_path[4096];
+    assert(snprintf(bad_path, sizeof(bad_path), "%s/bad.pem", directory) < (int)sizeof(bad_path));
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        write_file(bad_path, bad[i], strlen(bad[i]));
+        bad_bundle(host, system, bad_path);
+    }
+    /* Root can read any file. */
+    if (geteuid() != 0) {
+        assert(chmod(bad_path, 0) == 0);
+        bad_bundle(host, system, bad_path);
+    }
+    assert(remove(bad_path) == 0);
+    bad_bundle(host, system, bad_path);
 
     lean_dec(host);
     lean_dec(system);
