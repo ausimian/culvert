@@ -144,6 +144,16 @@ def serve(listener, ctx, mode, names):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
+            if mode in {"shutdown-shared", "shutdown-shared-timeout"}:
+                # Hold the connection until the client half-closes or aborts it.
+                try:
+                    raw = peer.unwrap()
+                    while raw.recv(16384):
+                        pass
+                except (ssl.SSLError, OSError):
+                    if mode == "shutdown-shared":
+                        raise
+                return
             if mode == "final-data":
                 peer.sendall(b"final")
             elif mode == "duplex":
@@ -190,7 +200,8 @@ CASES = [
     "echo", "ip", "dns", "tls12", "fragment", "duplex", "selector",
     "selector-busy", "starttls", "managed", "denied", "upgrade-fail", "prefix",
     "wrong-host", "untrusted", "expired", "truncated", "timeout", "cancel",
-    "abort", "abort-write", "final-data", "shutdown-timeout",
+    "abort", "abort-write", "final-data", "shutdown-timeout", "shutdown-shared",
+    "shutdown-shared-timeout",
 ]
 
 

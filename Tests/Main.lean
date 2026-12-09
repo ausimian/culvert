@@ -192,6 +192,59 @@ private def abortWrite (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig
   finally
     transport.tcp.close
 
+/-- A transport whose write-side shutdown waits at `gate`, so a test can hold a TLS shutdown
+after close_notify has been exchanged but before it completes. -/
+private structure GatedShutdown where
+  tcp : TCP.Socket.Client
+  entered : IO.Promise Unit
+  gate : IO.Promise (Except IO.Error Unit)
+  closes : IO.Ref Nat
+
+private instance : TLS.Transport GatedShutdown where
+  recv? t := t.tcp.recv?
+  sendAll t data := t.tcp.sendAll data
+  shutdown t := do
+    t.entered.resolve ()
+    Async.ofPromise (pure t.gate)
+    t.tcp.shutdown
+  close t := do
+    t.closes.modify (· + 1)
+    t.tcp.close
+    -- A deadline can expire before shutdown reaches the transport.
+    t.entered.resolve ()
+    t.gate.resolve (.error (IO.userError "test transport closed"))
+
+/-- Two concurrent shutdowns must agree. Without `expire` both succeed and the transport
+is never closed; with it, the first call's deadline fails both and closes it once. -/
+private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig)
+    (expire : Bool) : Async Unit := do
+  let transport : GatedShutdown :=
+    ⟨← TCP.Socket.Client.mk, ← IO.Promise.new, ← IO.Promise.new, ← IO.mkRef 0⟩
+  try
+    transport.tcp.connect addr
+    let config := if expire then { config with shutdownTimeoutMs := 75 } else config
+    let tls ← TLS.Stream.upgrade transport config
+    try
+      let first ← async (t := AsyncTask) tls.shutdown
+      await transport.entered
+      let second ← async (t := AsyncTask) tls.shutdown
+      if expire then
+        expectError (await first) "timed out"
+        expectError (await second) "timed out"
+        expectError tls.shutdown "timed out"
+        check ((← transport.closes.get) == 1) "expected one transport close"
+      else
+        transport.gate.resolve (.ok ())
+        await first
+        await second
+        tls.shutdown
+        check (← tls.recv? 1).isNone "expected authenticated EOF"
+        check ((← transport.closes.get) == 0) "shutdown closed the transport"
+    finally
+      tls.close
+  finally
+    transport.tcp.close
+
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
   let config : TLS.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
@@ -200,6 +253,8 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
   | "managed" => managed addr config
   | "cancel" => handshakeCancellation addr config
   | "abort-write" => abortWrite addr config
+  | "shutdown-shared" => sharedShutdown addr config false
+  | "shutdown-shared-timeout" => sharedShutdown addr config true
   | "timeout" =>
     expectError (TLS.Socket.connect addr { config with handshakeTimeoutMs := 75 }) "timed out"
   | "untrusted" =>
