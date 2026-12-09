@@ -7,6 +7,7 @@
 #include "../native/tls_shim.h"
 
 #include <assert.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stdio.h>
@@ -321,11 +322,38 @@ static void bad_bundle(lean_object *host, lean_object *system, const char *path)
     }
 }
 
+/* Report the OpenSSL headers and library in use, and fail unless their major versions agree
+   with each other and with TLS_TEST_OPENSSL_MAJOR when it is set. CI sets it so that a leg
+   cannot silently build against another OpenSSL. */
+static void check_openssl_version(void)
+{
+    unsigned header = OPENSSL_VERSION_MAJOR, library = OPENSSL_version_major();
+    printf("OpenSSL headers: %s; library: %s\n", OPENSSL_VERSION_TEXT,
+           OpenSSL_version(OPENSSL_VERSION));
+    fflush(stdout);
+    if (header != library) {
+        fprintf(stderr, "OpenSSL headers are major version %u but the library is %u\n", header,
+                library);
+        exit(1);
+    }
+    const char *expected = getenv("TLS_TEST_OPENSSL_MAJOR");
+    if (expected && *expected) {
+        char *end;
+        unsigned long major = strtoul(expected, &end, 10);
+        if (*end != '\0' || major != library) {
+            fprintf(stderr, "expected OpenSSL major version %s but the library is %u\n",
+                    expected, library);
+            exit(1);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 6);
     /* This must precede OpenSSL's first allocation. */
     assert(CRYPTO_set_mem_functions(test_malloc, test_realloc, test_free) == 1);
+    check_openssl_version();
     lean_initialize_runtime_module();
     lean_io_mark_end_initialization();
 

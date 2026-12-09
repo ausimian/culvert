@@ -20,17 +20,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # openssl_major is the major version each leg must build and run against.
         include:
-          - runner: ubuntu-latest
+          - name: Debian trixie, OpenSSL 3.5
+            runner: ubuntu-latest
             container: debian:trixie
-          - runner: macos-latest
+            openssl_major: '3'
+          - name: macOS, Homebrew openssl@3
+            runner: macos-latest
             container: ''
+            openssl_formula: openssl@3
+            openssl_major: '3'
+          - name: macOS, Homebrew openssl@4
+            runner: macos-latest
+            container: ''
+            openssl_formula: openssl@4
+            openssl_major: '4'
+    name: test (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     # Job-wide, so every Lake invocation builds with the same traced flags.
     env:
       TLS_STREAM_WERROR: '1'
       TLS_TEST_SANITIZE: '1'
+      # The engine test fails unless it runs against this OpenSSL major version.
+      TLS_TEST_OPENSSL_MAJOR: ${{ matrix.openssl_major }}
     steps:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -41,10 +55,24 @@ jobs:
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: |
-          brew install pkgconf openssl@3
-          openssl_prefix="$(brew --prefix openssl@3)"
+          brew install pkgconf "$OPENSSL_FORMULA"
+          openssl_prefix="$(brew --prefix "$OPENSSL_FORMULA")"
           echo "PKG_CONFIG_PATH=$openssl_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "$openssl_prefix/bin" >> "$GITHUB_PATH"
+        env:
+          OPENSSL_FORMULA: ${{ matrix.openssl_formula }}
+      - name: Check the OpenSSL version
+        run: |
+          version="$(pkg-config --modversion openssl)"
+          echo "pkg-config openssl: $version"
+          openssl version
+          case "$version" in
+            "$TLS_TEST_OPENSSL_MAJOR".*) ;;
+            *)
+              echo "::error::expected OpenSSL major version '$TLS_TEST_OPENSSL_MAJOR', but pkg-config found $version"
+              exit 1
+              ;;
+          esac
       - uses: leanprover/lean-action@v1
         with:
           auto-config: 'false'
