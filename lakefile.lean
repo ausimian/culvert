@@ -3,6 +3,7 @@ open Lake DSL
 
 package «tls-stream» where
   version := v!"0.1.0"
+  builtinLint := true
 
 private def pkgConfigArgs (output : String) : Array String := Id.run do
   let mut args := #[]
@@ -105,6 +106,7 @@ target tlsNative pkg : Dynlib := do
 @[default_target]
 lean_lib TLS where
   globs := #[.submodules `TLS, .one `TLS]
+  leanOptions := #[⟨`linter.missingDocs, true⟩]
   precompileModules := true
   moreLinkLibs := #[tlsNative]
 

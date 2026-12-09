@@ -1,38 +1,58 @@
 namespace TLS.Internal.OpenSSL
 
+/-- A native OpenSSL client session paired with an in-memory BIO for ciphertext. -/
 opaque Session : NonemptyType
+/-- A handle to a native session. Finalization frees it if `dispose` has not. -/
 abbrev Handle := Session.type
 
 /-- The native result uses three boxed fields, in this order. -/
 structure Result where
+  /-- The `tls_status` code: 0 done, 1 want read, 2 want write, 3 clean EOF, or
+  4 close_notify sent. -/
   status : Nat
+  /-- On success, the number of plaintext bytes a read produced or a write consumed. -/
   count : Nat
+  /-- The plaintext produced by a successful read. Empty otherwise. -/
   bytes : ByteArray
 
+/-- Create a client session that verifies `identity` as an IP address when `isIp`
+is set, and otherwise as a DNS name that is also sent via SNI. An empty `caFile`
+selects the system trust store. -/
 @[extern "tls_stream_create"]
 opaque create (identity : @& String) (isIp : Bool) (caFile : @& String) : IO Handle
 
+/-- Advance the client handshake. -/
 @[extern "tls_stream_handshake"]
 opaque handshake (session : @& Handle) : IO Result
 
+/-- Decrypt up to 16384 bytes of plaintext from the ciphertext fed so far. -/
 @[extern "tls_stream_read"]
 opaque read (session : @& Handle) : IO Result
 
+/-- Encrypt up to 16384 bytes of `bytes` starting at `offset`, which must be less than
+its size. -/
 @[extern "tls_stream_write"]
 opaque write (session : @& Handle) (bytes : @& ByteArray) (offset : USize) : IO Result
 
+/-- Send close_notify, or advance a shutdown already in progress. -/
 @[extern "tls_stream_shutdown"]
 opaque shutdown (session : @& Handle) : IO Result
 
+/-- Pass ciphertext from `offset`, which must be less than the size of `bytes`, to the
+session. Returns the number of bytes accepted, which is 0 when the BIO is full. -/
 @[extern "tls_stream_feed"]
 opaque feed (session : @& Handle) (bytes : @& ByteArray) (offset : USize) : IO Nat
 
+/-- Take all ciphertext waiting to be sent to the peer. Empty if none is pending. -/
 @[extern "tls_stream_drain"]
 opaque drain (session : @& Handle) : IO ByteArray
 
+/-- Mark the end of incoming ciphertext after the transport reaches EOF. -/
 @[extern "tls_stream_end_input"]
 opaque endInput (session : @& Handle) : IO Unit
 
+/-- Free the native session immediately. Calls on one handle, including this one, must not
+overlap. A later `dispose` is safe, but no other operation may use the handle afterwards. -/
 @[extern "tls_stream_dispose"]
 opaque dispose (session : @& Handle) : BaseIO Unit
 

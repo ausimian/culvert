@@ -18,10 +18,20 @@ inductive TrustStore where
 
 /-- Authenticated TLS client settings. Timeouts must be positive. -/
 structure ClientConfig where
+  /-- The identity the server certificate must match. `Socket.connectHost` replaces it
+  with the DNS name it was given. -/
   peer : PeerIdentity
+  /-- The certificate authorities used to verify the server's chain. -/
   trust : TrustStore := .system
+  /-- The TCP connect deadline in milliseconds for `Socket.connect`. In
+  `Socket.connectHost` it bounds DNS resolution and every address attempt together.
+  Upgrading an existing transport ignores it. -/
   connectTimeoutMs : UInt32 := 10000
+  /-- The TLS handshake deadline in milliseconds. It starts once the native session,
+  including its trust store, is set up. On expiry the transport is closed. -/
   handshakeTimeoutMs : UInt32 := 10000
+  /-- The deadline in milliseconds for `Stream.shutdown` to exchange close_notify
+  alerts. On expiry the stream is aborted and its transport closed. -/
   shutdownTimeoutMs : UInt32 := 5000
   deriving Repr
 

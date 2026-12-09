@@ -22,6 +22,8 @@ namespace Connection
 private def atomic (s : Connection) (action : Std.AtomicT Phase IO α) : IO α :=
   s.phase.atomically action
 
+/-- Open a TCP connection in plaintext mode. The connect deadline `timeoutMs` must be
+positive. -/
 def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
     (cancel : Option Std.CancellationContext := none) : Async Connection := do
   let tcp ← Socket.connectTCP addr timeoutMs cancel
@@ -40,12 +42,17 @@ private def withPlain (s : Connection) (action : Async α) : Async α := do
       if let .plain active ← get then set (Phase.plain (active - 1))
     leave
 
+/-- Receive up to `size` plaintext bytes, or `none` at EOF. Fails once upgrade has
+begun or the connection is closed. -/
 def recv? (s : Connection) (size : UInt64) : Async (Option ByteArray) :=
   s.withPlain (s.tcp.recv? size)
 
+/-- Send plaintext buffers in order. Fails once upgrade has begun or the connection is
+closed. -/
 def sendAll (s : Connection) (data : Array ByteArray) : Async Unit :=
   s.withPlain (s.tcp.sendAll data)
 
+/-- Send one plaintext buffer. Equivalent to `sendAll #[data]`. -/
 def send (s : Connection) (data : ByteArray) : Async Unit := s.sendAll #[data]
 
 /-- Upgrade once plaintext operations have quiesced. On an active plaintext

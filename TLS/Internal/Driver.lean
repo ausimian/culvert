@@ -8,10 +8,13 @@ namespace TLS.Internal
 
 open Std.Async
 
+/-- A one-shot promise carrying an operation's result or error. -/
 abbrev Reply (α : Type) := IO.Promise (Except IO.Error α)
 
+/-- Start `action` as a detached background task. -/
 def fork (action : Async Unit) : Async Unit := background (t := AsyncTask) action
 
+/-- Run `action` and resolve `reply` with its result or error. -/
 def complete (action : Async α) (reply : Reply α) : Async Unit := do
   let result ← try
     pure (.ok (← action))
@@ -19,6 +22,7 @@ def complete (action : Async α) (reply : Reply α) : Async Unit := do
     pure (.error error)
   reply.resolve result
 
+/-- Wait for `reply`, returning its result or rethrowing its error. -/
 def awaitReply (reply : Reply α) : Async α :=
   Async.ofPromise (pure reply)
 
@@ -49,9 +53,11 @@ private def closedError : IO.Error := .userError "TLS stream is closed"
 private def readBusy : IO.Error := .userError "TLS stream already has an outstanding receive"
 private def badSize : IO.Error := .userError "TLS receive size must be positive"
 
+/-- Reject a zero timeout for `operation`. -/
 def validateTimeout (ms : UInt32) (operation : String) : IO Unit :=
   if ms == 0 then throw (.userError s!"TLS {operation} timeout must be positive") else pure ()
 
+/-- Run a close action, ignoring any error it raises. -/
 def closeQuietly (action : IO Unit) : IO Unit :=
   try action catch _ => pure ()
 
@@ -404,6 +410,10 @@ private partial def Session.drive (s : Session α) : Async Unit := do
 private def Session.kick (s : Session α) : Async Unit := do
   if ← s.activate then fork s.drive
 
+/-- Start a session over `transport` and wait for the handshake within the configured
+deadline, which starts after the native session is created. `initialCiphertext`, at most
+65536 bytes, is processed before anything read from the transport. On any failure it
+closes the transport, ignoring errors from `close`. -/
 def Session.openSession [ops : Transport α] (transport : α) (config : ClientConfig)
     (initialCiphertext : ByteArray) (cancel : Option Std.CancellationContext) : Async (Session α) := do
   let (s, reply) ← try
@@ -429,6 +439,8 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
     closeQuietly (s.abort error)
     throw error
 
+/-- Queue buffers for encryption and wait until their ciphertext has been sent. Fails if
+the session has ended, shutdown has begun or completed, or eight writes are queued. -/
 def Session.sendAll (s : Session α) (data : Array ByteArray) : Async Unit := do
   let reply ← IO.Promise.new
   s.shared.atomically (m := IO) do
@@ -440,6 +452,8 @@ def Session.sendAll (s : Session α) (data : Array ByteArray) : Async Unit := do
   s.kick
   awaitReply reply
 
+/-- Wait for up to `size` plaintext bytes, or `none` after the peer's close_notify. Fails
+for a zero size or while another receive or selection is outstanding. -/
 def Session.recv (s : Session α) (size : UInt64) : Async (Option ByteArray) := do
   if size == 0 then throw badSize
   let reply ← IO.Promise.new
@@ -484,6 +498,7 @@ private def Session.unregister (s : Session α) (id : Nat) : Async Unit := do
         set { st with reader := none, revision := st.revision + 1 }
   return ← clear
 
+/-- The next receive selector identity, so cleanup only clears its own receiver. -/
 initialize selectorIds : IO.Ref Nat ← IO.mkRef 0
 
 -- Std's pure Selector constructor has a parameterless cleanup callback. Give each
@@ -500,9 +515,15 @@ initialize selectorIds : IO.Ref Nat ← IO.mkRef 0
 private instance : Nonempty (Selector (Option ByteArray)) :=
   ⟨⟨pure none, fun _ => pure (), pure ()⟩⟩
 
+/-- A selector for up to `size` plaintext bytes. Its cleanup clears the session's reader
+only if that reader was registered under this selector's identity. -/
 @[implemented_by mkRecvSelector]
 opaque Session.recvSelector (s : Session α) (size : UInt64) : Selector (Option ByteArray)
 
+/-- Send close_notify, wait for the peer's, then shut down the transport's write side
+within the shutdown deadline. Concurrent calls wait on the same shutdown, each under its
+own deadline, and calls after it completes return at once. Failure or timeout aborts the
+session. -/
 def Session.shutdown (s : Session α) : Async Unit := do
   let pending ← s.shared.atomically (m := IO) do
     let st ← get
@@ -520,6 +541,7 @@ def Session.shutdown (s : Session α) : Async Unit := do
       closeQuietly (s.abort error)
       throw error
 
+/-- Abort the session: close the transport and fail pending operations. Idempotent. -/
 def Session.close (s : Session α) : IO Unit := s.abort closedError
 
 end TLS.Internal
