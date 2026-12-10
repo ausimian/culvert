@@ -5,7 +5,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "tls_shim.h"
+#include "culvert_shim.h"
 
 #include <errno.h>
 #include <openssl/err.h>
@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 #if OPENSSL_VERSION_NUMBER < 0x30500000L
-#error "tls-stream requires OpenSSL 3.5 or later"
+#error "culvert requires OpenSSL 3.5 or later"
 #endif
 
 enum { RECORD_SIZE = 16384, BIO_CAPACITY = 65536 };
@@ -309,7 +309,7 @@ static lean_obj_res disposed(void)
     return error(TLS_FAIL_CLOSED, "session is disposed", NULL);
 }
 
-lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_obj_arg ca_file)
+lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_obj_arg ca_file)
 {
     ERR_clear_error();
     const char *name = lean_string_cstr(identity);
@@ -370,7 +370,7 @@ fail: {
     }
 }
 
-lean_obj_res tls_stream_handshake(b_lean_obj_arg handle)
+lean_obj_res culvert_handshake(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
     if (!session->ssl)
@@ -382,7 +382,7 @@ lean_obj_res tls_stream_handshake(b_lean_obj_arg handle)
                    : ssl_result(session->ssl, SSL_get_error(session->ssl, rc));
 }
 
-lean_obj_res tls_stream_read(b_lean_obj_arg handle)
+lean_obj_res culvert_read(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
     if (!session->ssl)
@@ -395,7 +395,7 @@ lean_obj_res tls_stream_read(b_lean_obj_arg handle)
                    : ssl_result(session->ssl, SSL_get_error(session->ssl, rc));
 }
 
-lean_obj_res tls_stream_write(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
+lean_obj_res culvert_write(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
 {
     struct session *session = lean_get_external_data(handle);
     if (!session->ssl)
@@ -412,7 +412,7 @@ lean_obj_res tls_stream_write(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_
     return rc == 1 ? result(TLS_DONE, count, NULL) : ssl_result(session->ssl, SSL_get_error(session->ssl, rc));
 }
 
-lean_obj_res tls_stream_shutdown(b_lean_obj_arg handle)
+lean_obj_res culvert_shutdown(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
     if (!session->ssl)
@@ -432,7 +432,7 @@ lean_obj_res tls_stream_shutdown(b_lean_obj_arg handle)
     return ssl_result(session->ssl, code);
 }
 
-lean_obj_res tls_stream_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
+lean_obj_res culvert_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
 {
     struct session *session = lean_get_external_data(handle);
     if (!session->network)
@@ -450,7 +450,7 @@ lean_obj_res tls_stream_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t
     return lean_io_result_mk_ok(lean_box(count));
 }
 
-lean_obj_res tls_stream_drain(b_lean_obj_arg handle)
+lean_obj_res culvert_drain(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
     if (!session->network)
@@ -471,7 +471,7 @@ lean_obj_res tls_stream_drain(b_lean_obj_arg handle)
     return lean_io_result_mk_ok(bytes);
 }
 
-lean_obj_res tls_stream_end_input(b_lean_obj_arg handle)
+lean_obj_res culvert_end_input(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
     if (!session->network)
@@ -482,7 +482,7 @@ lean_obj_res tls_stream_end_input(b_lean_obj_arg handle)
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-lean_obj_res tls_stream_dispose(b_lean_obj_arg handle)
+lean_obj_res culvert_dispose(b_lean_obj_arg handle)
 {
     dispose(lean_get_external_data(handle));
     return lean_io_result_mk_ok(lean_box(0));

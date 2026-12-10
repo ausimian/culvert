@@ -20,11 +20,11 @@ def main (args : List String) : IO UInt32 := do
   let bin := (← IO.appPath).parent.getD "."
   let root := bin / ".." / ".." / ".."
   unless ← (root / "Tests" / "peer.py").pathExists do
-    throw <| IO.userError s!"expected the tls-stream package three levels above {bin}"
+    throw <| IO.userError s!"expected the culvert package three levels above {bin}"
   let root ← IO.FS.realPath root
   let steps : Array (String × Array String) := #[
-    ("python3", #["Tests/peer.py", "--engine", (bin / "tls-engine-test").toString,
-      (bin / "tls-tests").toString] ++ args.toArray),
+    ("python3", #["Tests/peer.py", "--engine", (bin / "culvert-engine-test").toString,
+      (bin / "culvert-tests").toString] ++ args.toArray),
     ("python3", #["Tests/downstream.py"])]
   for (cmd, args) in steps do
     let code ← run root cmd args

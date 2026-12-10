@@ -22,7 +22,7 @@ def openssl(directory, *args):
 
 def create_certs(directory):
     openssl(directory, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-            "-subj", "/CN=tls-stream test CA", "-keyout", "ca.key", "-out", "ca.pem")
+            "-subj", "/CN=culvert test CA", "-keyout", "ca.key", "-out", "ca.pem")
     openssl(directory, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj",
             "/CN=localhost", "-keyout", "server.key", "-out", "server.csr")
     (directory / "server.ext").write_text(
@@ -235,10 +235,10 @@ CASES = [
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    # Absolute paths keep subprocess from searching PATH for names like ./tls-tests.
+    # Absolute paths keep subprocess from searching PATH for names like ./culvert-tests.
     parser.add_argument("--engine", type=os.path.abspath,
                         help="the in-memory engine test built by `lake build engineTest`")
-    parser.add_argument("client", type=os.path.abspath, help="the tls-tests executable")
+    parser.add_argument("client", type=os.path.abspath, help="the culvert-tests executable")
     parser.add_argument("modes", nargs="*", metavar="mode",
                         help="cases to run (default: all, including engine)")
     args = parser.parse_args()
@@ -248,7 +248,7 @@ def main():
     run_all = not args.modes
     if (run_all or "engine" in args.modes) and args.engine is None:
         parser.error("the engine case needs --engine")
-    with tempfile.TemporaryDirectory(prefix="tls-stream-") as directory:
+    with tempfile.TemporaryDirectory(prefix="culvert-") as directory:
         directory = Path(directory)
         create_certs(directory)
         if run_all or "engine" in args.modes:

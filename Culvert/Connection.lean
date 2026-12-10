@@ -1,14 +1,14 @@
 module
 
-public import TLS.Socket
--- Private imports keep `TLS.Internal` and the stream's constructor out of the public API.
-import all TLS.Stream
-import all TLS.Internal.Async
-import all TLS.Internal.Driver
+public import Culvert.Socket
+-- Private imports keep `Culvert.Internal` and the stream's constructor out of the public API.
+import all Culvert.Stream
+import all Culvert.Internal.Async
+import all Culvert.Internal.Driver
 
 public section
 
-namespace TLS
+namespace Culvert
 
 open Std.Async
 
@@ -53,13 +53,13 @@ private def withPlain (s : Connection) (action : Async α) : Async α := do
     leave
 
 /-- Receive up to `size` plaintext bytes, or `none` at EOF. Raises
-`TLS.Error.invalidState` once upgrade has begun, or `TLS.Error.closed` once the connection
+`Culvert.Error.invalidState` once upgrade has begun, or `Culvert.Error.closed` once the connection
 is closed. -/
 def recv? (s : Connection) (size : UInt64) : Async (Option ByteArray) :=
   s.withPlain (s.tcp.recv? size)
 
-/-- Send plaintext buffers in order. Raises `TLS.Error.invalidState` once upgrade has
-begun, or `TLS.Error.closed` once the connection is closed. -/
+/-- Send plaintext buffers in order. Raises `Culvert.Error.invalidState` once upgrade has
+begun, or `Culvert.Error.closed` once the connection is closed. -/
 def sendAll (s : Connection) (data : Array ByteArray) : Async Unit :=
   s.withPlain (s.tcp.sendAll data)
 
@@ -103,14 +103,14 @@ private def upgradeWith (s : Connection) (config : ClientConfig) (initialCiphert
   return socket
 
 /-- Upgrade once plaintext operations have quiesced. On an active plaintext operation, or
-after an upgrade, the attempt raises `TLS.Error.invalidState` before ownership changes, and
-on a closed connection it raises `TLS.Error.closed`.
+after an upgrade, the attempt raises `Culvert.Error.invalidState` before ownership changes, and
+on a closed connection it raises `Culvert.Error.closed`.
 
 During the handshake, the first of its completion, its failure, the expiry or cancellation
 of its deadline, and a `close` decides the result. So a `close` that comes first raises
-`TLS.Error.closed`, and a failure or expiry that comes first is raised even if `close`
+`Culvert.Error.closed`, and a failure or expiry that comes first is raised even if `close`
 follows before `upgrade` returns. A `close` after the handshake succeeds but before
-`upgrade` returns also raises `TLS.Error.closed`, because the socket is then closed. -/
+`upgrade` returns also raises `Culvert.Error.closed`, because the socket is then closed. -/
 def upgrade (s : Connection) (config : ClientConfig)
     (initialCiphertext : ByteArray := ByteArray.empty)
     (cancel : Option Std.CancellationContext := none) : Async Socket :=
@@ -138,4 +138,4 @@ private def Internal.upgradeConnection (s : Connection) (config : ClientConfig)
     (probe : Internal.HandshakeProbe) : Async Socket :=
   s.upgradeWith config ByteArray.empty none probe
 
-end TLS
+end Culvert

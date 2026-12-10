@@ -1,13 +1,13 @@
 module
 
-public import TLS.Stream
+public import Culvert.Stream
 public import Std.Async.DNS
--- Private imports keep `TLS.Internal` out of the public API.
-import all TLS.Internal.Async
+-- Private imports keep `Culvert.Internal` out of the public API.
+import all Culvert.Internal.Async
 
 public section
 
-namespace TLS
+namespace Culvert
 
 open Std.Async
 
@@ -24,7 +24,7 @@ def upgrade (tcp : TCP.Socket.Client) (config : ClientConfig)
 
 /-- Open a plain TCP connection to `addr` within `timeout` milliseconds, which must be
 positive. The socket is closed if the connection fails, times out, or is cancelled. Expiry
-raises `TLS.Error.timeout .connect` and cancellation `TLS.Error.cancelled .connect`; a
+raises `Culvert.Error.timeout .connect` and cancellation `Culvert.Error.cancelled .connect`; a
 failed connect raises the transport's error. -/
 def connectTCP (addr : Std.Net.SocketAddress) (timeout : UInt32)
     (cancel : Option Std.CancellationContext := none) : Async TCP.Socket.Client := do
@@ -81,4 +81,4 @@ def connectHost (host : String) (port : UInt16) (settings : ClientSettings := {}
   throw last
 
 end Socket
-end TLS
+end Culvert

@@ -4,9 +4,9 @@ module
 
 import Std.Async.Timer
 import Std.Sync.CancellationContext
-import TLS.Error
+import Culvert.Error
 
-namespace TLS.Internal
+namespace Culvert.Internal
 
 open Std.Async
 
@@ -61,4 +61,4 @@ def validateTimeout (ms : UInt32) (operation : Operation) : IO Unit :=
 def closeQuietly (action : IO Unit) : IO Unit :=
   try action catch _ => pure ()
 
-end TLS.Internal
+end Culvert.Internal

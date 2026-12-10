@@ -1,13 +1,13 @@
 module
 
-import TLS.Http
+import Culvert.Http
 -- `#guard` evaluates the error codec at compile time.
-meta import TLS.Error
+meta import Culvert.Error
 -- The tests use internal seams, which are private to the library.
-import all TLS.Connection
-import all TLS.Internal.Async
-import all TLS.Internal.Driver
-import all TLS.Internal.Engine
+import all Culvert.Connection
+import all Culvert.Internal.Async
+import all Culvert.Internal.Driver
+import all Culvert.Internal.Engine
 
 open Std.Async
 
@@ -22,15 +22,15 @@ private def expectFailure (action : Async α) : Async Unit := do
   catch _ => pure true
   check found "expected an I/O error"
 
-/-- Run `action`, which must fail with a `TLS.Error` satisfying `expected`. -/
-private def expectError (action : Async α) (expected : TLS.Error → Bool) : Async Unit := do
+/-- Run `action`, which must fail with a `Culvert.Error` satisfying `expected`. -/
+private def expectError (action : Async α) (expected : Culvert.Error → Bool) : Async Unit := do
   let found ← try
     let _ ← action
     pure false
   catch error =>
-    match TLS.Error.ofIOError? error with
+    match Culvert.Error.ofIOError? error with
     | some tls => check (expected tls) s!"unexpected TLS error: {repr tls}"
-    | none => throw (IO.userError s!"expected a TLS.Error, got: {error}")
+    | none => throw (IO.userError s!"expected a Culvert.Error, got: {error}")
     pure true
   check found "expected an I/O error"
 
@@ -40,7 +40,7 @@ private def unableToGetIssuerCertLocally := 20
 private def hostnameMismatch := 62
 
 /-- Whether an error is a certificate verification failure with the given code. -/
-private def verification (code : Nat) : TLS.Error → Bool
+private def verification (code : Nat) : Culvert.Error → Bool
   | .verification c _ => c == code
   | _ => false
 
@@ -54,12 +54,12 @@ private def readExactly (recv : UInt64 → Async (Option ByteArray)) (size : Nat
     bytes := bytes ++ data
   return bytes
 
-private def closeHandshake (tls : TLS.Socket) : Async Unit := do
+private def closeHandshake (tls : Culvert.Socket) : Async Unit := do
   tls.shutdown
   tls.shutdown
   check (← tls.recv? 1).isNone "expected authenticated EOF"
 
-private def echo (tls : TLS.Socket) : Async Unit := do
+private def echo (tls : Culvert.Socket) : Async Unit := do
   let payload := "lean tls".toUTF8
   -- This also verifies that the optional adapter compiles and uses TLS.
   Std.Http.Transport.sendAll tls #[payload.extract 0 2, ByteArray.empty, payload.extract 2 8]
@@ -67,7 +67,7 @@ private def echo (tls : TLS.Socket) : Async Unit := do
   check (received == payload) "echo contents differed"
   closeHandshake tls
 
-private def selector (tls : TLS.Socket) : Async Unit := do
+private def selector (tls : Culvert.Socket) : Async Unit := do
   expectError (tls.recv? 0) (· matches .invalidArgument _)
   let timer ← Selector.sleep 25
   let result ← Selectable.one #[
@@ -92,7 +92,7 @@ private def gated (inner : Selector α) (entered gate registered : IO.Promise Un
     registered.resolve ()
   unregisterFn := inner.unregisterFn
 
-private def selectorBusy (tls : TLS.Socket) : Async Unit := do
+private def selectorBusy (tls : Culvert.Socket) : Async Unit := do
   -- Identical calls in one body, which the compiler is free to merge into one value.
   let first := tls.recvSelector 3
   let second := tls.recvSelector 3
@@ -118,7 +118,7 @@ private def selectorBusy (tls : TLS.Socket) : Async Unit := do
   check ((← readExactly tls.recv? 5) == "sage!".toUTF8) "selector dropped its remainder"
   closeHandshake tls
 
-private def duplex (tls : TLS.Socket) : Async Unit := do
+private def duplex (tls : Culvert.Socket) : Async Unit := do
   let count := 2 * 1024 * 1024
   let a := ByteArray.mk (Array.replicate count 65)
   let (b, _) ← Async.concurrently (readExactly tls.recv? count) (tls.send a)
@@ -130,7 +130,7 @@ private def plaintextReply (recv : UInt64 → Async (Option ByteArray)) : Async 
   let received ← readExactly recv expected.size
   check (received == expected) "server rejected STARTTLS"
 
-private def rawUpgrade (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig)
+private def rawUpgrade (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
     (mode : String) : Async Unit := do
   let tcp ← TCP.Socket.Client.mk
   try
@@ -143,19 +143,19 @@ private def rawUpgrade (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig
       plaintextReply tcp.recv?
       if mode == "prefix" then
         let alert ← readExactly tcp.recv? 7
-        expectError (TLS.Socket.upgrade tcp config alert) (· matches .protocol .handshake _)
+        expectError (Culvert.Socket.upgrade tcp config alert) (· matches .protocol .handshake _)
       else if mode == "upgrade-fail" then
-        expectError (TLS.Socket.upgrade tcp { config with peer := .dns "other.test" })
+        expectError (Culvert.Socket.upgrade tcp { config with peer := .dns "other.test" })
           (verification hostnameMismatch)
       else
-        let tls ← TLS.Socket.upgrade tcp config
+        let tls ← Culvert.Socket.upgrade tcp config
         try echo tls finally tls.close
       expectFailure (tcp.send "plaintext".toUTF8)
   finally
     tcp.close
 
-private def managed (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig) : Async Unit := do
-  let conn ← TLS.Connection.connect addr
+private def managed (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig) : Async Unit := do
+  let conn ← Culvert.Connection.connect addr
   try
     conn.send "STARTTLS\r\n".toUTF8
     plaintextReply conn.recv?
@@ -166,19 +166,19 @@ private def managed (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig) :
   finally
     conn.close
 
-private def handshakeCancellation (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig) :
+private def handshakeCancellation (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig) :
     Async Unit := do
   let ctx ← Std.CancellationContext.new
   background (t := AsyncTask) do
     sleep 50
     ctx.cancel .cancel
   -- Usually the handshake, but a slow connect is cancelled first.
-  expectError (TLS.Socket.connect addr config (some ctx)) (· matches .cancelled _)
+  expectError (Culvert.Socket.connect addr config (some ctx)) (· matches .cancelled _)
 
 /-- Closing a `Connection` while it upgrades raises `closed`, not the handshake's I/O error. -/
-private def closeDuringUpgrade (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig) :
+private def closeDuringUpgrade (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig) :
     Async Unit := do
-  let conn ← TLS.Connection.connect addr
+  let conn ← Culvert.Connection.connect addr
   try
     let upgrade ← async (t := AsyncTask) (conn.upgrade config)
     sleep 50
@@ -187,7 +187,7 @@ private def closeDuringUpgrade (addr : Std.Net.SocketAddress) (config : TLS.Clie
   finally
     conn.close
 
-private def abortPending (tls : TLS.Socket) : Async Unit := do
+private def abortPending (tls : Culvert.Socket) : Async Unit := do
   let reader ← async (t := AsyncTask) (tls.recv? 1)
   sleep 20
   tls.close
@@ -202,7 +202,7 @@ private structure PausableTransport where
   started : IO.Promise Unit
   aborted : IO.Promise (Except IO.Error Unit)
 
-private instance : TLS.Transport PausableTransport where
+private instance : Culvert.Transport PausableTransport where
   recv? t := t.tcp.recv?
   sendAll t data := do
     if ← t.paused.get then
@@ -215,12 +215,12 @@ private instance : TLS.Transport PausableTransport where
     t.tcp.close
     t.aborted.resolve (.error (IO.userError "test transport closed"))
 
-private def abortWrite (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig) : Async Unit := do
+private def abortWrite (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig) : Async Unit := do
   let transport : PausableTransport :=
     ⟨← TCP.Socket.Client.mk, ← IO.mkRef false, ← IO.Promise.new, ← IO.Promise.new⟩
   try
     transport.tcp.connect addr
-    let tls ← TLS.Stream.upgrade transport config
+    let tls ← Culvert.Stream.upgrade transport config
     try
       transport.paused.set true
       let writer ← async (t := AsyncTask) (tls.send "blocked".toUTF8)
@@ -245,7 +245,7 @@ private structure GatedShutdown where
   left : IO.Promise Unit
   closes : IO.Ref Nat
 
-private instance : TLS.Transport GatedShutdown where
+private instance : Culvert.Transport GatedShutdown where
   recv? t := t.tcp.recv?
   sendAll t data := t.tcp.sendAll data
   shutdown t := do
@@ -268,11 +268,11 @@ private structure Expiry where
   joined : IO.Promise Unit
   finished : IO.Promise Unit
 
-private def Expiry.probe (e : Expiry) : TLS.Internal.ShutdownProbe where
+private def Expiry.probe (e : Expiry) : Culvert.Internal.ShutdownProbe where
   wait _ _ := do
     e.started.resolve ()
     await e.fire
-    throw (TLS.Error.timeout .shutdown).toIOError
+    throw (Culvert.Error.timeout .shutdown).toIOError
   joined := e.joined.resolve ()
   finished := e.finished.resolve ()
 
@@ -301,14 +301,14 @@ callers join one shutdown, held at the transport's half-close, before either out
 released. If success commits first, a later expiry must not abort: both succeed and the
 transport stays open. If expiry commits first, a later half-close must not revive it: both
 see the timeout and the transport is closed once. -/
-private def sharedShutdown (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig)
+private def sharedShutdown (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
     (expireFirst : Bool) : Async Unit := do
   let transport : GatedShutdown :=
     ⟨← TCP.Socket.Client.mk, ← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new, ← IO.mkRef 0⟩
   let expiry : Expiry := ⟨← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new, ← IO.Promise.new⟩
   try
     transport.tcp.connect addr
-    let tls ← TLS.Internal.Session.openSession transport config ByteArray.empty none expiry.probe
+    let tls ← Culvert.Internal.Session.openSession transport config ByteArray.empty none expiry.probe
     try
       let first ← async (t := AsyncTask) tls.shutdown
       reach expiry.started "its watchdog started" [("first shutdown", first)]
@@ -360,24 +360,24 @@ private def HandshakeGate.new : BaseIO HandshakeGate := do
     ← IO.Promise.new⟩
 
 private def HandshakeGate.probe (g : HandshakeGate) (observe : Bool) :
-    TLS.Internal.HandshakeProbe where
+    Culvert.Internal.HandshakeProbe where
   wait reply _ _ := do
     g.started.resolve ()
     if observe then
-      try TLS.Internal.awaitReply reply catch _ => g.failed.resolve ()
+      try Culvert.Internal.awaitReply reply catch _ => g.failed.resolve ()
     await g.fire
-    throw (TLS.Error.timeout .handshake).toIOError
+    throw (Culvert.Error.timeout .handshake).toIOError
   settled := do
     g.settled.resolve ()
     await g.release
 
-/-- Run `action`, which must fail with an error from the transport, not a `TLS.Error`. -/
+/-- Run `action`, which must fail with an error from the transport, not a `Culvert.Error`. -/
 private def expectTransportError (action : Async α) : Async Unit := do
   let found ← try
     let _ ← action
     pure false
   catch error =>
-    check (TLS.Error.ofIOError? error).isNone s!"expected a transport error, got: {error}"
+    check (Culvert.Error.ofIOError? error).isNone s!"expected a transport error, got: {error}"
     pure true
   check found "expected an I/O error"
 
@@ -387,15 +387,15 @@ returns. In `upgrade-close-first` the close comes before expiry and must raise `
 `upgrade-expire-first` the expiry settles first, and a close before the result is read must
 not replace the timeout. In `upgrade-reset` the peer resets the connection, and a close
 after that must not hide the transport error. -/
-private def upgradeRace (addr : Std.Net.SocketAddress) (config : TLS.ClientConfig)
+private def upgradeRace (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
     (mode : String) : Async Unit := do
   let gate ← HandshakeGate.new
   unless mode == "upgrade-expire-first" do gate.release.resolve ()
-  let conn ← TLS.Connection.connect addr
+  let conn ← Culvert.Connection.connect addr
   try
     let probe := gate.probe (mode == "upgrade-reset")
     let upgrade ← async (t := AsyncTask) do
-      discard <| TLS.Internal.upgradeConnection conn config probe
+      discard <| Culvert.Internal.upgradeConnection conn config probe
     let tasks := [("upgrade", upgrade)]
     reach gate.started "its handshake wait started" tasks
     match mode with
@@ -422,59 +422,59 @@ private def upgradeRace (addr : Std.Net.SocketAddress) (config : TLS.ClientConfi
 
 -- Every error round-trips through `IO.Error`, including text fields that contain the tag
 -- marker, separators or newlines, and survives rewrapping as `IO.userError (toString e)`.
-private def samples : List TLS.Error :=
+private def samples : List Culvert.Error :=
   [.timeout .connect, .timeout .dnsLookup, .timeout .handshake, .timeout .shutdown,
    .cancelled .connect, .cancelled .dnsLookup, .cancelled .handshake, .closed, .receiveBusy,
    .sendQueueFull, .writeClosed, .invalidState "connection is no longer in plaintext mode",
    .invalidArgument "receive size must be positive", .invalidArgument "",
    .invalidArgument ": x", .trustStore "could not load certificate authorities: error:1",
    .noAddresses, .verification 62 "hostname mismatch: error:2", .verification 10 "",
-   .protocol .handshake "", .protocol .read "error:3 [TLS.Error.closed]",
+   .protocol .handshake "", .protocol .read "error:3 [Culvert.Error.closed]",
    .protocol .write "two\nlines]", .peerClosed .handshake, .peerClosed .write,
    .truncated "", .truncated "a: b", .internal "engine returned an invalid status"]
 
-#guard samples.all fun e => TLS.Error.ofIOError? e.toIOError == some e
-#guard samples.all fun e => TLS.Error.ofIOError? (IO.userError (toString e.toIOError)) == some e
-#guard (TLS.Error.timeout .handshake).toString ==
-  "TLS handshake timed out [TLS.Error.timeout .handshake]"
+#guard samples.all fun e => Culvert.Error.ofIOError? e.toIOError == some e
+#guard samples.all fun e => Culvert.Error.ofIOError? (IO.userError (toString e.toIOError)) == some e
+#guard (Culvert.Error.timeout .handshake).toString ==
+  "TLS handshake timed out [Culvert.Error.timeout .handshake]"
 
 -- Anything that is not exactly an encoded TLS error decodes to `none`.
 #guard [IO.userError "connection timed out", IO.userError "TLS handshake timed out",
     IO.Error.timeExpired 60 "TLS handshake timed out", .unexpectedEof,
-    IO.userError "TLS stream is closed [TLS.Error.timeout .handshake]",
-    IO.userError "TLS handshake timed out [TLS.Error.timeout .handshake] ",
-    IO.userError "context: TLS stream is closed [TLS.Error.closed]",
-    IO.userError "TLS handshake failed [TLS.Error.verification x]",
-    IO.userError "TLS handshake timed out [TLS.Error.timeout handshake]"].all
-  (TLS.Error.ofIOError? · |>.isNone)
+    IO.userError "TLS stream is closed [Culvert.Error.timeout .handshake]",
+    IO.userError "TLS handshake timed out [Culvert.Error.timeout .handshake] ",
+    IO.userError "context: TLS stream is closed [Culvert.Error.closed]",
+    IO.userError "TLS handshake failed [Culvert.Error.verification x]",
+    IO.userError "TLS handshake timed out [Culvert.Error.timeout handshake]"].all
+  (Culvert.Error.ofIOError? · |>.isNone)
 
 -- connectHost authenticates its host, so it must not accept a peer it would ignore.
 #guard_msgs (drop info) in
-#check_failure fun (config : TLS.ClientConfig) =>
-  TLS.Socket.connectHost "localhost" 443 config
+#check_failure fun (config : Culvert.ClientConfig) =>
+  Culvert.Socket.connectHost "localhost" 443 config
 
 /-- Identities that every supported OpenSSL rejects are invalid arguments. A name longer
 than 255 bytes is too long for SNI. -/
-private def invalidIdentities (config : TLS.ClientConfig) : Async Unit := do
-  let peers : List TLS.PeerIdentity :=
+private def invalidIdentities (config : Culvert.ClientConfig) : Async Unit := do
+  let peers : List Culvert.PeerIdentity :=
     [.ip "256.1.1.1", .ip "1.2.3", .ip "[::1]", .ip "localhost",
      .dns (String.ofList (List.replicate 256 'a'))]
   for peer in peers do
-    expectError (TLS.Internal.Engine.create { config with peer }) (· matches .invalidArgument _)
+    expectError (Culvert.Internal.Engine.create { config with peer }) (· matches .invalidArgument _)
 
-/-- Engine calls on a disposed handle raise `TLS.Error.closed` instead of using the freed
+/-- Engine calls on a disposed handle raise `Culvert.Error.closed` instead of using the freed
 session. -/
-private def disposedEngine (config : TLS.ClientConfig) : Async Unit := do
-  let engine ← TLS.Internal.Engine.create config
-  TLS.Internal.Engine.dispose engine
-  expectError (TLS.Internal.Engine.handshake engine) (· == .closed)
-  expectError (TLS.Internal.Engine.write engine "x".toUTF8 0) (· == .closed)
-  expectError (TLS.Internal.Engine.feed engine "x".toUTF8 0) (· == .closed)
-  expectError (TLS.Internal.Engine.drain engine) (· == .closed)
+private def disposedEngine (config : Culvert.ClientConfig) : Async Unit := do
+  let engine ← Culvert.Internal.Engine.create config
+  Culvert.Internal.Engine.dispose engine
+  expectError (Culvert.Internal.Engine.handshake engine) (· == .closed)
+  expectError (Culvert.Internal.Engine.write engine "x".toUTF8 0) (· == .closed)
+  expectError (Culvert.Internal.Engine.feed engine "x".toUTF8 0) (· == .closed)
+  expectError (Culvert.Internal.Engine.drain engine) (· == .closed)
 
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
-  let config : TLS.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
+  let config : Culvert.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
   match mode with
   | "starttls" | "upgrade-fail" | "prefix" | "denied" => rawUpgrade addr config mode
   | "managed" => managed addr config
@@ -486,17 +486,17 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
   | "shutdown-shared" => sharedShutdown addr config false
   | "shutdown-shared-timeout" => sharedShutdown addr config true
   | "timeout" =>
-    expectError (TLS.Socket.connect addr { config with handshakeTimeoutMs := 75 })
+    expectError (Culvert.Socket.connect addr { config with handshakeTimeoutMs := 75 })
       (· == .timeout .handshake)
   | "untrusted" =>
-    expectError (TLS.Socket.connect addr { config with trust := .system })
+    expectError (Culvert.Socket.connect addr { config with trust := .system })
       (verification unableToGetIssuerCertLocally)
   | "handshake-eof" =>
-    expectError (TLS.Socket.connect addr config) (· matches .protocol .handshake _)
+    expectError (Culvert.Socket.connect addr config) (· matches .protocol .handshake _)
   | "expired" =>
-    expectError (TLS.Socket.connect addr config) (verification certHasExpired)
+    expectError (Culvert.Socket.connect addr config) (verification certHasExpired)
   | "wrong-host" =>
-    expectError (TLS.Socket.connect addr { config with peer := .dns "other.test" })
+    expectError (Culvert.Socket.connect addr { config with peer := .dns "other.test" })
       (verification hostnameMismatch)
   | _ =>
     if mode == "ip" then
@@ -504,8 +504,8 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
       disposedEngine config
     -- connectHost takes no peer identity; the server must authenticate as the host.
     let tls ← if mode == "dns" then
-        TLS.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
-      else TLS.Socket.connect addr (if mode == "ip" then
+        Culvert.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
+      else Culvert.Socket.connect addr (if mode == "ip" then
         { config with peer := .ip "127.0.0.1" }
       else if mode == "shutdown-timeout" then { config with shutdownTimeoutMs := 75 }
       else config)

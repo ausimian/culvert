@@ -1,4 +1,4 @@
-# tls-stream — asynchronous TLS streams for Lean 4
+# Culvert — asynchronous TLS streams for Lean 4
 
 **Design proposal · 9 December 2026**
 
@@ -20,18 +20,18 @@ This is an implementation design, not an existing or compiler-tested library. Al
 
 ## 2. Naming and package structure
 
-Recommended repository: **tls-stream**. Lake package: **`«tls-stream»`**. Library target, root module and public namespace: **`TLS`**.
+Repository: **culvert**. Lake package: **`culvert`**. Library target, root module and public namespace: **`Culvert`**.
 
-TLS is the protocol, OpenSSL is an implementation detail. The neutral project name deliberately avoids implying official adoption or endorsement by Lean. Describe it as an independent third-party Lean 4 library. Avoid adding third-party declarations to the `Std` or `Lean` namespaces. `TLS.Socket` is the convenient TCP-specific type and `TLS.Stream α` the general TLS wrapper. The repository and registry name are recommendations, not a reservation or exhaustive availability check.
+Module names are global across a Lake workspace, so a generic root such as `TLS` would make imports ambiguous for any project that also depends on another package providing it, and the dependent could not work around that. A distinctive name avoids the clash for both modules and declarations. A culvert is an enclosed channel that carries a stream, as the library encloses an existing byte stream. TLS is the protocol, OpenSSL is an implementation detail. The project name deliberately avoids implying official adoption or endorsement by Lean. Describe it as an independent third-party Lean 4 library. Avoid adding third-party declarations to the `Std` or `Lean` namespaces. `Culvert.Socket` is the convenient TCP-specific type and `Culvert.Stream α` the general TLS wrapper. When the project was renamed, Reservoir and GitHub had no Lean package, module or namespace named `Culvert`.
 
 ```text
-tls-stream/
+culvert/
 ├── lakefile.lean
 ├── lean-toolchain
 ├── README.md
 ├── LICENSE
-├── TLS.lean
-├── TLS/
+├── Culvert.lean
+├── Culvert/
 │   ├── Config.lean
 │   ├── Error.lean
 │   ├── Transport.lean
@@ -44,8 +44,8 @@ tls-stream/
 │       ├── Async.lean
 │       └── Driver.lean
 ├── native/
-│   ├── tls_shim.c
-│   └── tls_shim.h
+│   ├── culvert_shim.c
+│   └── culvert_shim.h
 └── Tests/
     ├── Engine.lean
     ├── Stream.lean
@@ -53,9 +53,9 @@ tls-stream/
     └── Http.lean
 ```
 
-Root import `TLS` exports the public core but does not import `TLS.Http`. Consumers wanting the standard HTTP adapter import it explicitly.
+Root import `Culvert` exports the public core but does not import `Culvert.Http`. Consumers wanting the standard HTTP adapter import it explicitly.
 
-The library uses the Lean module system. Everything in `TLS.Internal` is private, and the public modules reach it through private `import all`. A dependent therefore cannot name an internal declaration, even if it imports an internal module directly. Only a module of its own that uses `import all` on an internal module could.
+The library uses the Lean module system. Everything in `Culvert.Internal` is private, and the public modules reach it through private `import all`. A dependent therefore cannot name an internal declaration, even if it imports an internal module directly. Only a module of its own that uses `import all` on an internal module could.
 
 ### How Lean packages work
 
@@ -67,11 +67,11 @@ A minimal starting configuration in `lakefile.lean`:
 import Lake
 open Lake DSL
 
-package «tls-stream» where
+package culvert where
   version := v!"0.1.0"
 
 @[default_target]
-lean_lib TLS
+lean_lib Culvert
 ```
 
 This declares only the Lean portion; it deliberately does not pretend to build the C shim. Use a programmable Lake configuration to compile the shim against Lean's headers and OpenSSL, attach the native object/library to the Lean library's linking configuration, and propagate its OpenSSL link requirements to downstream consumers. See the Lake manual's target and native-link configuration and the Lean FFI examples. Test native executable linking and interactive evaluation/imports; consider `precompileModules` where appropriate.
@@ -83,15 +83,15 @@ The `lean-toolchain` file specifies an exact supported Lean toolchain (e.g. a re
 Example downstream `lakefile.lean` fragment (replace the URL and revision with actual published values):
 
 ```lean
-require «tls-stream» from git "<repository-url>" @ "<release-tag>"
+require culvert from git "<repository-url>" @ "<release-tag>"
 ```
 
 Then in a Lean source file:
 
 ```lean
-import TLS
+import Culvert
 -- Optional:
-import TLS.Http
+import Culvert.Http
 ```
 
 No dependency on mathlib is required.
@@ -122,9 +122,9 @@ Lean's TCP implementation already uses libuv and asynchronous promises. A promis
 
 ```mermaid
 flowchart TD
-    App["Application (SMTP, IMAP, custom protocol)"] --> TLS["TLS.Stream / TLS.Socket"]
-    HTTP["Optional Std.Http.Transport adapter"] --> TLS
-    TLS --> Driver["Lean async session driver"]
+    App["Application (SMTP, IMAP, custom protocol)"] --> Culvert["Culvert.Stream / Culvert.Socket"]
+    HTTP["Optional Std.Http.Transport adapter"] --> Culvert
+    Culvert --> Driver["Lean async session driver"]
     Driver --> Engine["OpenSSL TLS engine (C FFI)"]
     Engine --> BIO["BIO pair: encrypted input/output"]
     Driver <--> BIO
@@ -140,14 +140,14 @@ This is a sans-I/O TLS engine in the practical sense: no direct network access b
 
 ## 5. Proposed public API
 
-Keep the core independent of HTTP by introducing a small transport class in `TLS.Transport`. It needs a meaningful termination operation; implement the TCP adapter using the explicit standard-library close API. The ownership implications of a raw socket upgrade are discussed in section 8.
+Keep the core independent of HTTP by introducing a small transport class in `Culvert.Transport`. It needs a meaningful termination operation; implement the TCP adapter using the explicit standard-library close API. The ownership implications of a raw socket upgrade are discussed in section 8.
 
 Public type/signature sketch (not a compilable module):
 
 ```lean
 import Std.Async.TCP
 
-namespace TLS
+namespace Culvert
 
 class Transport (α : Type) where
   recv? : α → UInt64 → Std.Async.Async (Option ByteArray)
@@ -194,20 +194,20 @@ abbrev Socket := Stream Std.Async.TCP.Socket.Client
 -- Stream.shutdown (s : Stream α) : Std.Async.Async Unit
 -- Stream.close (s : Stream α) : IO Unit
 
-end TLS
+end Culvert
 ```
 
 The stream captures its underlying transport implementation at construction (alternatively put `[Transport α]` on operations). Use namespace functions and dot notation, not public raw OpenSSL handles. Socket-specific forwarding functions may be supplied if needed for convenient dot notation.
 
-`recv?` returns up to the requested length, with `none` meaning authenticated clean EOF, never merely “not ready.” Reject zero-size receives or document them explicitly. `sendAll` preserves order and resolves after its ciphertext is accepted by the underlying transport, not after an acknowledgement from the peer. Report failures through `IO.Error` at the Async boundary, since `Std.Http.Transport` and the rest of `Std.Async` work in `IO`. Each failure the library raises is a `TLS.Error` (see Errors below), encoded in that `IO.Error` so that callers can recover it. `shutdown` is an asynchronous TLS shutdown operation; `close` is a prompt, idempotent abort/cleanup request rather than an unbounded wait.
+`recv?` returns up to the requested length, with `none` meaning authenticated clean EOF, never merely “not ready.” Reject zero-size receives or document them explicitly. `sendAll` preserves order and resolves after its ciphertext is accepted by the underlying transport, not after an acknowledgement from the peer. Report failures through `IO.Error` at the Async boundary, since `Std.Http.Transport` and the rest of `Std.Async` work in `IO`. Each failure the library raises is a `Culvert.Error` (see Errors below), encoded in that `IO.Error` so that callers can recover it. `shutdown` is an asynchronous TLS shutdown operation; `close` is a prompt, idempotent abort/cleanup request rather than an unbounded wait.
 
 ### Direct connection
 
 ```lean
 def sendSecure (addr : Std.Net.SocketAddress)
-    (config : TLS.ClientConfig) (payload : ByteArray) :
+    (config : Culvert.ClientConfig) (payload : ByteArray) :
     Std.Async.Async Unit := do
-  let tls ← TLS.Socket.connect addr config
+  let tls ← Culvert.Socket.connect addr config
   try
     tls.send payload
     tls.shutdown
@@ -219,39 +219,39 @@ def sendSecure (addr : Std.Net.SocketAddress)
 
 ```lean
 def startTls (tcp : Std.Async.TCP.Socket.Client)
-    (config : TLS.ClientConfig)
+    (config : Culvert.ClientConfig)
     (initialCiphertext : ByteArray) :
-    Std.Async.Async TLS.Socket := do
-  TLS.Socket.upgrade tcp config initialCiphertext
+    Std.Async.Async Culvert.Socket := do
+  Culvert.Socket.upgrade tcp config initialCiphertext
 ```
 
 Before this call, the application sends the plaintext protocol's upgrade request, parses and validates the complete success response, stops plaintext I/O, and passes any bytes beyond the plaintext boundary as initial ciphertext. There is no generic STARTTLS command: SMTP, IMAP, LDAP and PostgreSQL negotiate upgrades differently. After the call, all access is through the TLS handle. Direct TLS is just TCP connect followed by upgrade with an empty prefix. If connection establishment or handshake fails, close any socket already allocated before propagating the original error.
 
-Optional hostname convenience: `Std.Async.DNS.getAddrInfo` resolves a host/service asynchronously to `Array Std.Net.IPAddr`. `TLS.Socket.connectHost (host : String) (port : UInt16) (settings : TLS.ClientSettings := {}) : Std.Async.Async TLS.Socket` uses this result, constructs `Std.Net.SocketAddress` values with the requested port, and tries addresses under a bounded deadline (cleaning up failed connections). Preserve the original hostname as the expected peer identity and DNS SNI name, not the resolved IP address. The settings deliberately carry no peer identity, so a caller cannot supply one that the hostname would silently replace. This needs no new native DNS binding.
+Optional hostname convenience: `Std.Async.DNS.getAddrInfo` resolves a host/service asynchronously to `Array Std.Net.IPAddr`. `Culvert.Socket.connectHost (host : String) (port : UInt16) (settings : Culvert.ClientSettings := {}) : Std.Async.Async Culvert.Socket` uses this result, constructs `Std.Net.SocketAddress` values with the requested port, and tries addresses under a bounded deadline (cleaning up failed connections). Preserve the original hostname as the expected peer identity and DNS SNI name, not the resolved IP address. The settings deliberately carry no peer identity, so a caller cannot supply one that the hostname would silently replace. This needs no new native DNS binding.
 
 ### Errors
 
-`TLS.Error` in `TLS.Error` names every failure the library raises: `timeout` and `cancelled` carry the `TLS.Operation` (connect, DNS lookup, handshake or shutdown), followed by `closed`, `receiveBusy`, `sendQueueFull`, `writeClosed`, `invalidState`, `invalidArgument`, `trustStore`, `noAddresses`, `verification` (OpenSSL’s `X509_V_ERR_*` code and text), `protocol` (the operation and OpenSSL’s error queue), `peerClosed`, `truncated` and `internal`.
+`Culvert.Error` in `Culvert.Error` names every failure the library raises: `timeout` and `cancelled` carry the `Culvert.Operation` (connect, DNS lookup, handshake or shutdown), followed by `closed`, `receiveBusy`, `sendQueueFull`, `writeClosed`, `invalidState`, `invalidArgument`, `trustStore`, `noAddresses`, `verification` (OpenSSL’s `X509_V_ERR_*` code and text), `protocol` (the operation and OpenSSL’s error queue), `peerClosed`, `truncated` and `internal`.
 
-`IO.Error` is a closed inductive, so the error travels as `IO.userError` with a stable encoding: the message, then a tag holding the constructor and its non-text fields, as in `TLS handshake failed: hostname mismatch: … [TLS.Error.verification 62]`. `TLS.Error.toIOError` encodes and `TLS.Error.ofIOError? : IO.Error → Option TLS.Error` decodes. Decoding takes the last tag, rebuilds the candidate error from the tag and the text before it, and accepts it only if it re-encodes to exactly the input. Text fields come last in a message, so they need no escaping. The decoder therefore never matches prose, rewording a message changes the encoder and decoder together, and the encoding survives `IO.userError ∘ toString`, which `Std.Http` uses to rewrap errors. Transport errors are not wrapped and decode to `none`.
+`IO.Error` is a closed inductive, so the error travels as `IO.userError` with a stable encoding: the message, then a tag holding the constructor and its non-text fields, as in `TLS handshake failed: hostname mismatch: … [Culvert.Error.verification 62]`. `Culvert.Error.toIOError` encodes and `Culvert.Error.ofIOError? : IO.Error → Option Culvert.Error` decodes. Decoding takes the last tag, rebuilds the candidate error from the tag and the text before it, and accepts it only if it re-encodes to exactly the input. Text fields come last in a message, so they need no escaping. The decoder therefore never matches prose, rewording a message changes the encoder and decoder together, and the encoding survives `IO.userError ∘ toString`, which `Std.Http` uses to rewrap errors. Transport errors are not wrapped and decode to `none`.
 
-The native shim classifies its own failures. It raises `IO.Error.otherError` with a failure kind in the low byte of the code and, for verification failures, the `SSL_get_verify_result` code above it. A failed SSL operation is classified as verification when the verify result is set, and as truncation when OpenSSL reports an unexpected EOF. `TLS.Error.truncated` is reserved for EOF after the handshake; during the handshake it is a handshake failure. `TLS.Internal.Engine` converts these errors into `TLS.Error` at the FFI boundary, so the public encoding has a single implementation in Lean.
+The native shim classifies its own failures. It raises `IO.Error.otherError` with a failure kind in the low byte of the code and, for verification failures, the `SSL_get_verify_result` code above it. A failed SSL operation is classified as verification when the verify result is set, and as truncation when OpenSSL reports an unexpected EOF. `Culvert.Error.truncated` is reserved for EOF after the handshake; during the handshake it is a handshake failure. `Culvert.Internal.Engine` converts these errors into `Culvert.Error` at the FFI boundary, so the public encoding has a single implementation in Lean.
 
-Mapping onto other `IO.Error` constructors such as `timeExpired` or `resourceBusy` was rejected: transport errors use them too, so a TCP timeout could not be told apart from a TLS one, the operation and verification code would be lost, and `toString` would add an error code to every message. Raising errors in `EIO TLS.Error` was also rejected because the `Transport` methods and `Std.Http.Transport` are in `IO`.
+Mapping onto other `IO.Error` constructors such as `timeExpired` or `resourceBusy` was rejected: transport errors use them too, so a TCP timeout could not be told apart from a TLS one, the operation and verification code would be lost, and `toString` would add an error code to every message. Raising errors in `EIO Culvert.Error` was also rejected because the `Transport` methods and `Std.Http.Transport` are in `IO`.
 
 ## 6. Optional HTTP interoperability
 
-Lean's standard library already provides `Std.Http.Transport` and an instance for `Std.Async.TCP.Socket.Client`. Its public methods accept the very same Async and Selector types. The optional adapter in `TLS.Http` would be:
+Lean's standard library already provides `Std.Http.Transport` and an instance for `Std.Async.TCP.Socket.Client`. Its public methods accept the very same Async and Selector types. The optional adapter in `Culvert.Http` would be:
 
 ```lean
-import TLS
+import Culvert
 import Std.Http.Transport
 
-instance {α : Type} : Std.Http.Transport (TLS.Stream α) where
-  recv := TLS.Stream.recv?
-  sendAll := TLS.Stream.sendAll
-  recvSelector := TLS.Stream.recvSelector
-  close := TLS.Stream.close
+instance {α : Type} : Std.Http.Transport (Culvert.Stream α) where
+  recv := Culvert.Stream.recv?
+  sendAll := Culvert.Stream.sendAll
+  recvSelector := Culvert.Stream.recvSelector
+  close := Culvert.Stream.close
 ```
 
 This sketch assumes the stream captures its transport dictionary. Adjust instance constraints accordingly if it does not.

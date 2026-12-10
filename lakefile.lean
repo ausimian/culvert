@@ -1,7 +1,7 @@
 import Lake
 open Lake DSL
 
-package «tls-stream» where
+package culvert where
   version := v!"0.1.0"
 
 private def pkgConfigArgs (output : String) : Array String := Id.run do
@@ -30,14 +30,14 @@ private def opensslFlags (kind override : String) : IO (Array String) := do
   return pkgConfigArgs flags
 
 input_file shimSource where
-  path := "native" / "tls_shim.c"
+  path := "native" / "culvert_shim.c"
 
 input_file engineSource where
   path := "Tests" / "engine.c"
 
 -- Dependents compile the shim too, so a new compiler warning must not fail their builds.
 private def warningFlags : IO (Array String) := do
-  let werror := if (← IO.getEnv "TLS_STREAM_WERROR") == some "1" then #["-Werror"] else #[]
+  let werror := if (← IO.getEnv "CULVERT_WERROR") == some "1" then #["-Werror"] else #[]
   return #["-std=c11", "-Wall", "-Wextra"] ++ werror
 
 /--
@@ -99,7 +99,7 @@ private def headerTrace (oFile source : System.FilePath) (args : Array String) :
 /-- Compile a C source that includes the shim header against OpenSSL and Lean. -/
 private def buildShimO (oFile : System.FilePath) (source : Job System.FilePath)
     (flags : Array String) : FetchM (Job System.FilePath) := do
-  let cflags ← opensslFlags "--cflags" "TLS_STREAM_OPENSSL_CFLAGS"
+  let cflags ← opensslFlags "--cflags" "CULVERT_OPENSSL_CFLAGS"
   let includeDir ← getLeanIncludeDir
   let weakArgs := #["-I", includeDir.toString]
   let traceArgs := cflags ++ (← warningFlags) ++ flags
@@ -109,13 +109,13 @@ private def buildShimO (oFile : System.FilePath) (source : Job System.FilePath)
   -- The Lean include directory is a weak argument, so trace the toolchain instead.
   buildO oFile source weakArgs traceArgs (extraDepTrace := getLeanTrace)
 
-target tlsShim pkg : System.FilePath := do
-  buildShimO (pkg.buildDir / "native" / "tls_shim.o") (← shimSource.fetch) #["-fPIC"]
+target culvertShim pkg : System.FilePath := do
+  buildShimO (pkg.buildDir / "native" / "culvert_shim.o") (← shimSource.fetch) #["-fPIC"]
 
 private def opensslLinkFlags : IO (Array String) := do
   unless System.Platform.isLinux do
-    return ← opensslFlags "--libs" "TLS_STREAM_OPENSSL_LIBS"
-  let flags ← match ← IO.getEnv "TLS_STREAM_OPENSSL_LIBS" with
+    return ← opensslFlags "--libs" "CULVERT_OPENSSL_LIBS"
+  let flags ← match ← IO.getEnv "CULVERT_OPENSSL_LIBS" with
     | some flags => pure ((flags.splitOn "\n").toArray.filter (!·.isEmpty))
     | none =>
       let dir ← IO.Process.run {
@@ -131,7 +131,7 @@ private def opensslLinkFlags : IO (Array String) := do
         | "-lcrypto" => (dir / "libcrypto.a").toString
         | other => other)
   unless flags.any (·.endsWith "/libssl.a") && flags.any (·.endsWith "/libcrypto.a") do
-    throw (IO.userError "TLS_STREAM_OPENSSL_LIBS must specify libssl.a and libcrypto.a on Linux")
+    throw (IO.userError "CULVERT_OPENSSL_LIBS must specify libssl.a and libcrypto.a on Linux")
   return flags.push "-Wl,--exclude-libs,ALL"
 
 /-- On Linux, make `job` depend on the static OpenSSL archives in the link flags. -/
@@ -145,12 +145,12 @@ private def traceOpensslArchives (job : Job α) (flags : Array String) : FetchM 
       job := job.zipWith (fun value _ => value) archive
   return job
 
-target tlsNative pkg : Dynlib := do
+target culvertNative pkg : Dynlib := do
   let flags ← opensslLinkFlags
   -- Lean's runtime also exports crypto symbols. On ELF, the OpenSSL archives
   -- above supply local definitions so the loader cannot mix implementations.
-  let obj ← traceOpensslArchives (← tlsShim.fetch) flags
-  let name := "tls_stream_shim"
+  let obj ← traceOpensslArchives (← culvertShim.fetch) flags
+  let name := "culvert_shim"
   let library := pkg.sharedLibDir / nameToSharedLib name
   if System.Platform.isLinux then
     buildSharedLib name library #[obj] #[] #[] flags (linker := "cc")
@@ -158,15 +158,15 @@ target tlsNative pkg : Dynlib := do
     buildLeanSharedLib name library #[obj] #[] #[] flags
 
 @[default_target]
-lean_lib TLS where
-  globs := #[.submodules `TLS, .one `TLS]
+lean_lib Culvert where
+  globs := #[.submodules `Culvert, .one `Culvert]
   leanOptions := #[⟨`linter.missingDocs, true⟩]
   precompileModules := true
-  moreLinkLibs := #[tlsNative]
+  moreLinkLibs := #[culvertNative]
 
 /--
 The `lake lint` driver. It runs Lake's builtin linters over every module the
-`TLS` library's globs select. Naming each module matters: `lake lint` reports
+`Culvert` library's globs select. Naming each module matters: `lake lint` reports
 only the modules a named module reaches through public imports, so a module
 that no other module imports would otherwise go unchecked. Arguments after
 `lake lint --` are passed to the builtin lint as options, such as
@@ -174,14 +174,14 @@ that no other module imports would otherwise go unchecked. Arguments after
 -/
 @[lint_driver]
 script lint (args) do
-  let some pkg ← findPackageByName? `«tls-stream»
-    | error "lint: cannot find the tls-stream package"
-  let some lib := pkg.findLeanLib? `TLS
-    | error "lint: cannot find the TLS library"
+  let some pkg ← findPackageByName? `culvert
+    | error "lint: cannot find the culvert package"
+  let some lib := pkg.findLeanLib? `Culvert
+    | error "lint: cannot find the Culvert library"
   let mods := (← lib.getModuleArray).map (·.name.toString) |>.qsort (· < ·)
   -- With no modules, `lake lint` would fall back to the default target roots.
   if mods.isEmpty then
-    error "lint: the TLS library's globs select no modules"
+    error "lint: the Culvert library's globs select no modules"
   -- On stderr, so that `--code-quality` output on stdout stays JSON.
   IO.eprintln s!"Linting {mods.size} modules: {", ".intercalate mods.toList}"
   -- `--builtin-only` skips this driver, so the child does not run it again.
@@ -192,16 +192,16 @@ script lint (args) do
   }
   child.wait
 
-lean_exe «tls-tests» where
+lean_exe «culvert-tests» where
   root := `Tests.Main
 
 /--
 The in-memory engine test: `Tests/engine.c` linked against its own build of
 the shim, with trust-store loads redirected to counters. Set
-`TLS_TEST_SANITIZE=1` when building to enable ASan and UBSan.
+`CULVERT_TEST_SANITIZE=1` when building to enable ASan and UBSan.
 -/
 target engineTest pkg : System.FilePath := do
-  let sanitize := if (← IO.getEnv "TLS_TEST_SANITIZE").any (!·.isEmpty)
+  let sanitize := if (← IO.getEnv "CULVERT_TEST_SANITIZE").any (!·.isEmpty)
     then #["-g", "-fsanitize=address,undefined"] else #[]
   let shim ← buildShimO (pkg.buildDir / "native" / "engine-shim.o") (← shimSource.fetch)
     (#["-pthread",
@@ -212,7 +212,7 @@ target engineTest pkg : System.FilePath := do
   let flags ← opensslLinkFlags
   let objs ← traceOpensslArchives (main.zipWith (·, ·) shim) flags
   let leanLib ← getLeanLibDir
-  let exe := pkg.binDir / "tls-engine-test"
+  let exe := pkg.binDir / "culvert-engine-test"
   let traceArgs := #["-pthread"] ++ sanitize ++ flags
   objs.mapM fun (main, shim) => do
     addLeanTrace
@@ -232,6 +232,6 @@ separate downstream package. Arguments after `lake test --` select loopback
 cases by name, as in `Tests/peer.py`.
 -/
 @[test_driver]
-lean_exe «tls-test-driver» where
+lean_exe «culvert-test-driver» where
   root := `Tests.Driver
-  needs := #[TLS, «tls-tests», engineTest]
+  needs := #[Culvert, «culvert-tests», engineTest]
