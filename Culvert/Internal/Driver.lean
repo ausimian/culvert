@@ -157,6 +157,8 @@ structure Session (α : Type) where
   private shutdownTimeout : UInt32
   private probe : ShutdownProbe
 
+variable {α : Type}
+
 private def Session.activate (s : Session α) : BaseIO Bool := s.shared.atomically do
   let st ← get
   if st.running || st.terminal.isSome then return false
@@ -287,9 +289,7 @@ private def Session.park (s : Session α) (revision : Nat) : BaseIO Bool :=
 
 private def Session.receiveResult (s : Session α) (m : Machine)
     (result : Except IO.Error (Option ByteArray)) : IO Machine := do
-  match ← (match result with
-    | .ok data => pure data
-    | .error error => throw error : IO _) with
+  match ← EIO.ofExcept result with
   | none =>
     Engine.endInput s.engine
     return { m with reading := false, inputEOF := true, inputGen := m.inputGen + 1 }
@@ -306,6 +306,16 @@ private def Session.feed (s : Session α) (m : Machine) : IO Machine := do
   if offset == m.input.size then
     return { m with input := ByteArray.empty, inputOffset := 0, inputGen := m.inputGen + 1 }
   return { m with inputOffset := offset, inputGen := m.inputGen + 1 }
+
+/-- Skip up to `limit` consecutive empty buffers so empty chunks do not waste driver steps,
+while keeping large all-empty batches bounded by the driver's burst and close checks. -/
+private def skipEmpty (data : Array ByteArray) (index limit : Nat) : Nat :=
+  match limit with
+  | 0 => index
+  | limit + 1 =>
+    if h : index < data.size then
+      if data[index].isEmpty then skipEmpty data (index + 1) limit else index
+    else index
 
 private def Session.advance (s : Session α) (st : Shared) (m : Machine)
     (halfClose : Async Unit) : Async (Option Machine) := do
@@ -329,9 +339,12 @@ private def Session.advance (s : Session α) (st : Shared) (m : Machine)
   | .halfClosed => return none
   | .open =>
     let write := st.writes[0]?
+    let m := match write with
+      | some req => { m with writeIndex := skipEmpty req.data m.writeIndex 64 }
+      | none => m
     let data := write.bind (·.data[m.writeIndex]?)
     if let some bytes := data then
-      if bytes.isEmpty then return some { m with writeIndex := m.writeIndex + 1 }
+      if bytes.isEmpty then return some m
     else if write.isSome && !m.sending then
       s.finishWrite
       return some { m with writeIndex := 0, writeOffset := 0 }
@@ -395,8 +408,10 @@ private partial def Session.drive (s : Session α) : Async Unit := do
         m := next
         burst := burst + 1
         if burst == 64 then
-          sleep 1
-          burst := 0
+          -- Yield the pool worker after a burst so other tasks stay scheduled.
+          s.machine.set m
+          fork s.drive
+          return
       else
         s.machine.set m
         if ← s.park st.revision then return
