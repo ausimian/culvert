@@ -198,26 +198,13 @@ target engineTest pkg : System.FilePath := do
     return art.path
 
 /--
-Build the library and test binaries, run the loopback suite and the engine
-test, then check the library from a separate downstream package. Arguments
-after `lake test --` select loopback cases by name, as in `Tests/peer.py`.
+The test driver, `Tests/Driver.lean`. Lake builds it and the targets in
+`needs` with the options given to `lake test`, such as `--no-build`. It then
+runs the loopback suite and the engine test, and checks the library from a
+separate downstream package. Arguments after `lake test --` select loopback
+cases by name, as in `Tests/peer.py`.
 -/
 @[test_driver]
-script test (args) do
-  let pkg ← getRootPackage
-  let dir ← IO.FS.realPath pkg.dir
-  let lake := (← getLake).toString
-  let run (cmd : String) (args : Array String) : IO UInt32 := do
-    let child ← IO.Process.spawn { cmd, args, cwd := dir }
-    child.wait
-  let code ← run lake #["build", "TLS", "tls-tests", "engineTest"]
-  if code != 0 then return code
-  let bin ← IO.FS.realPath pkg.binDir
-  let steps : Array (String × Array String) := #[
-    (lake, #["env", "python3", "Tests/peer.py",
-      "--engine", (bin / "tls-engine-test").toString, (bin / "tls-tests").toString] ++ args),
-    ("python3", #["Tests/downstream.py"])]
-  for (cmd, args) in steps do
-    let code ← run cmd args
-    if code != 0 then return code
-  return 0
+lean_exe «tls-test-driver» where
+  root := `Tests.Driver
+  needs := #[TLS, «tls-tests», engineTest]
