@@ -87,9 +87,20 @@ def without(paths, directory):
     )
 
 
+# The platform's shared library suffix, and the loader's search path variables.
+if sys.platform == "darwin":
+    SHARED = "dylib"
+    LOADER_PATHS = ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
+else:
+    SHARED = "so"
+    LOADER_PATHS = ("LD_LIBRARY_PATH",)
+
 # Lean's shared libraries: `libleanshared` and its numbered parts, and the
 # `_shared` libraries of the toolchain's packages, such as `libLake_shared`.
-LEAN_LIBRARY = re.compile(r"lib(leanshared(_\d+)?|(Init|Std|Lean|Lake)_shared)\.dylib")
+LEAN_LIBRARY = re.compile(
+    r"lib(leanshared(_\d+)?|(Init|Std|Lean|Lake)_shared)\." + re.escape(SHARED)
+)
+SHIM = f"libculvert_shim.{SHARED}"
 
 
 def lean_library(name):
@@ -104,7 +115,7 @@ def check_shim_dependencies(package):
     through `@rpath` or the loader path, which `lake exe` sets up and a direct
     run does not.
     """
-    shim = package / ".lake" / "build" / "lib" / "libculvert_shim.dylib"
+    shim = package / ".lake" / "build" / "lib" / SHIM
     if not shim.is_file():
         raise SystemExit(f"the downstream build did not produce {shim}")
 
@@ -126,19 +137,19 @@ def check_shim_dependencies(package):
 
 
 def run_directly(executable, directory, env):
-    """Run `executable` on macOS without `lake exe` or Lean's libraries.
+    """Run `executable` without `lake exe` or Lean's libraries.
 
     Under `lake test`, the inherited search path includes the toolchain's
     libraries, so a shim that depends on them would still load. Other entries,
     such as a custom OpenSSL's, are kept.
     """
     env = env.copy()
-    for name in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
+    for name in LOADER_PATHS:
         if name in env:
             env[name] = os.pathsep.join(
                 entry for entry in env[name].split(os.pathsep)
                 if entry and not any(
-                    lean_library(file.name) for file in Path(entry).glob("*.dylib")
+                    lean_library(file.name) for file in Path(entry).glob(f"*.{SHARED}")
                 )
             )
     subprocess.run([executable], check=True, cwd=directory, env=env)
@@ -239,6 +250,7 @@ def main : IO Unit := do
         subprocess.run(["lake", "build", "smoke", "Hidden"], check=True, cwd=directory, env=env)
         if sys.platform == "darwin":
             check_shim_dependencies(package)
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
             run_directly(directory / ".lake" / "build" / "bin" / "smoke", directory, env)
         else:
             subprocess.run(["lake", "exe", "smoke"], check=True, cwd=directory, env=env)

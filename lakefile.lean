@@ -153,7 +153,14 @@ target culvertNative pkg : Dynlib := do
   let name := "culvert_shim"
   let library := pkg.sharedLibDir / nameToSharedLib name
   if System.Platform.isLinux then
-    buildSharedLib name library #[obj] #[] #[] flags (linker := "cc")
+    -- The soname is the shim's absolute path. A dependent's executable records
+    -- it as `DT_NEEDED`, so it loads the shim from there without
+    -- `LD_LIBRARY_PATH`, as on macOS. The path is a traced argument, so a shim
+    -- built or cached for another location is relinked rather than reused.
+    -- `-Xlinker` passes the path intact even if it contains a comma.
+    let soname ← if library.isAbsolute then pure library else (· / library) <$> IO.currentDir
+    buildSharedLib name library #[obj] #[] #[]
+      (flags ++ #["-Xlinker", "-soname", "-Xlinker", soname.toString]) (linker := "cc")
   else if System.Platform.isOSX then
     -- No Lean libraries: the executable or `lean` process that loads the shim
     -- provides the runtime, and the shim's references to it bind there. A
