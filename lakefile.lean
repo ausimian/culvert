@@ -49,13 +49,15 @@ is upgraded. Plain `-M` lists system headers too; `-MM` would miss an OpenSSL
 installed under `/usr/include`.
 -/
 private def includedFilesTrace (source : System.FilePath) (args : Array String) :
-    JobM BuildTrace := do
+    IO BuildTrace := do
   -- A private depfile, since the scan runs even when the object is current.
   let rules ← IO.FS.withTempFile fun _ depFile => do
     -- The scan's options come last, so they win over any in `args`.
-    discard <| captureProc' {
+    let out ← IO.Process.output {
       cmd := "cc", args := #[source.toString] ++ args ++ #["-M", "-MF", depFile.toString]
     }
+    unless out.exitCode == 0 do
+      throw <| IO.userError s!"`cc -M` exited with code {out.exitCode}:\n{out.stderr.trimAscii}"
     IO.FS.readFile depFile
   -- The first rule is `targets: files`, with backslash-newline continuations
   -- and spaces in paths escaped with a backslash. `-MP` adds an empty rule
@@ -64,11 +66,36 @@ private def includedFilesTrace (source : System.FilePath) (args : Array String) 
   let some files := lines.findSome? fun line =>
       let words := pkgConfigArgs line
       (words.findIdx? (·.endsWith ":")).map fun i => words.extract (i + 1) words.size
-    | error s!"unexpected dependency rules for {source}:\n{rules}"
+    | throw <| IO.userError s!"unexpected dependency rules:\n{rules}"
   let mut trace := BuildTrace.nil "included files"
   for file in files do
     trace := trace.mix (← BuildTrace.compute (System.FilePath.mk (file.replace "$$" "$")))
   return trace
+
+/--
+Trace the files `source` includes, as `includedFilesTrace` does. If the scan
+fails for any reason, such as Apple Clang rejecting `-M` with several `-arch`
+flags, warn and return a random trace instead. It never matches the trace
+saved by an earlier build, so the object is recompiled every time rather than
+reused with headers that may have changed. That compile runs with the real
+flags, so errors from the headers, such as the shim's OpenSSL version check,
+still fail the build.
+-/
+private def headerTrace (oFile source : System.FilePath) (args : Array String) :
+    JobM BuildTrace := do
+  -- Plain `IO`: Lake fails a job that logs an error, even if it is caught.
+  match ← (includedFilesTrace source args).toBaseIO with
+  | .ok trace => return trace
+  | .error e =>
+    logWarning s!"header tracking is disabled for {oFile}, so it is recompiled on every \
+      build; could not list the headers of {source}: {e}"
+    -- The modification time is far in the future so that `--old`, which falls
+    -- back to comparing times when the hash misses, rebuilds the object too.
+    return {
+      caption := "header scan failed"
+      hash := Hash.ofByteArray (← IO.getRandomBytes 8)
+      mtime := { sec := 1 <<< 62, nsec := 0 }
+    }
 
 /-- Compile a C source that includes the shim header against OpenSSL and Lean. -/
 private def buildShimO (oFile : System.FilePath) (source : Job System.FilePath)
@@ -78,7 +105,7 @@ private def buildShimO (oFile : System.FilePath) (source : Job System.FilePath)
   let weakArgs := #["-I", includeDir.toString]
   let traceArgs := cflags ++ (← warningFlags) ++ flags
   let source ← source.mapM fun file => do
-    addTrace (← includedFilesTrace file (weakArgs ++ traceArgs))
+    addTrace (← headerTrace oFile file (weakArgs ++ traceArgs))
     return file
   -- The Lean include directory is a weak argument, so trace the toolchain instead.
   buildO oFile source weakArgs traceArgs (extraDepTrace := getLeanTrace)
