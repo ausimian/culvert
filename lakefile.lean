@@ -3,7 +3,6 @@ open Lake DSL
 
 package «tls-stream» where
   version := v!"0.1.0"
-  builtinLint := true
 
 private def pkgConfigArgs (output : String) : Array String := Id.run do
   let mut args := #[]
@@ -164,6 +163,34 @@ lean_lib TLS where
   leanOptions := #[⟨`linter.missingDocs, true⟩]
   precompileModules := true
   moreLinkLibs := #[tlsNative]
+
+/--
+The `lake lint` driver. It runs Lake's builtin linters over every module the
+`TLS` library's globs select. Naming each module matters: `lake lint` reports
+only the modules a named module reaches through public imports, so a module
+that no other module imports would otherwise go unchecked. Arguments after
+`lake lint --` are passed to the builtin lint as options, such as
+`--linters=-linter.unusedVariables`.
+-/
+@[lint_driver]
+script lint (args) do
+  let some pkg ← findPackageByName? `«tls-stream»
+    | error "lint: cannot find the tls-stream package"
+  let some lib := pkg.findLeanLib? `TLS
+    | error "lint: cannot find the TLS library"
+  let mods := (← lib.getModuleArray).map (·.name.toString) |>.qsort (· < ·)
+  -- With no modules, `lake lint` would fall back to the default target roots.
+  if mods.isEmpty then
+    error "lint: the TLS library's globs select no modules"
+  -- On stderr, so that `--code-quality` output on stdout stays JSON.
+  IO.eprintln s!"Linting {mods.size} modules: {", ".intercalate mods.toList}"
+  -- `--builtin-only` skips this driver, so the child does not run it again.
+  let child ← IO.Process.spawn {
+    cmd := (← getLake).toString
+    args := #["lint", "--builtin-only"] ++ mods ++ args.toArray
+    cwd := pkg.dir
+  }
+  child.wait
 
 lean_exe «tls-tests» where
   root := `Tests.Main
