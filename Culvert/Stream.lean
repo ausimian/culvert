@@ -1,15 +1,15 @@
 module
 
-public import TLS.Config
-public import TLS.Transport
+public import Culvert.Config
+public import Culvert.Transport
 public import Std.Async.Select
 public import Std.Sync.CancellationContext
--- Private imports keep `TLS.Internal` out of the public API.
-import all TLS.Internal.Driver
+-- Private imports keep `Culvert.Internal` out of the public API.
+import all Culvert.Internal.Driver
 
 public section
 
-namespace TLS
+namespace Culvert
 
 open Std.Async
 
@@ -22,8 +22,8 @@ namespace Stream
 
 /-- Take ownership of a connected byte transport and authenticate the peer. On any
 failure the transport is closed. Stop all raw I/O before calling this function. A rejected
-certificate raises `TLS.Error.verification`, and an expired handshake deadline raises
-`TLS.Error.timeout .handshake`. -/
+certificate raises `Culvert.Error.verification`, and an expired handshake deadline raises
+`Culvert.Error.timeout .handshake`. -/
 -- Lean cannot yet specialize a public function on code from a private import.
 @[nospecialize] def upgrade [Transport α] (transport : α) (config : ClientConfig)
     (initialCiphertext : ByteArray := ByteArray.empty)
@@ -32,8 +32,8 @@ certificate raises `TLS.Error.verification`, and an expired handshake deadline r
 
 /-- Send a sequence of buffers in order. Resolves after the ciphertext is sent
 through the underlying transport. Up to eight calls may be queued at once: another raises
-`TLS.Error.sendQueueFull`, and a call after `shutdown` begins raises
-`TLS.Error.writeClosed`. -/
+`Culvert.Error.sendQueueFull`, and a call after `shutdown` begins raises
+`Culvert.Error.writeClosed`. -/
 def sendAll (stream : Stream α) (data : Array ByteArray) : Async Unit :=
   stream.session.sendAll data
 
@@ -42,24 +42,24 @@ def send (stream : Stream α) (data : ByteArray) : Async Unit :=
   stream.sendAll #[data]
 
 /-- Receive up to `size` decrypted bytes. `none` means authenticated EOF. A zero size
-raises `TLS.Error.invalidArgument`, a second outstanding receive or selection raises
-`TLS.Error.receiveBusy`, and EOF without close_notify raises `TLS.Error.truncated`. -/
+raises `Culvert.Error.invalidArgument`, a second outstanding receive or selection raises
+`Culvert.Error.receiveBusy`, and EOF without close_notify raises `Culvert.Error.truncated`. -/
 def recv? (stream : Stream α) (size : UInt64) : Async (Option ByteArray) :=
   stream.session.recv size
 
 /-- Select on decrypted input. A selection that would be a second outstanding receive
-raises `TLS.Error.receiveBusy` without disturbing the first. Losing a selection leaves any decrypted
+raises `Culvert.Error.receiveBusy` without disturbing the first. Losing a selection leaves any decrypted
 bytes available to the next receive. -/
 def recvSelector (stream : Stream α) (size : UInt64) : Selector (Option ByteArray) :=
   stream.session.recvSelector size
 
 /-- Exchange TLS close_notify alerts and shut down the transport's write side. Concurrent
 calls share one shutdown, its deadline and its result. On expiry they raise
-`TLS.Error.timeout .shutdown`, and so do later operations on the aborted stream. -/
+`Culvert.Error.timeout .shutdown`, and so do later operations on the aborted stream. -/
 def shutdown (stream : Stream α) : Async Unit := stream.session.shutdown
 
 /-- Abort outstanding operations and close the underlying transport. Idempotent. Pending
-and later operations raise `TLS.Error.closed`. -/
+and later operations raise `Culvert.Error.closed`. -/
 def close (stream : Stream α) : IO Unit := stream.session.close
 
 end Stream
@@ -68,4 +68,4 @@ end Stream
 opens its session directly so that `close` can reach it during the handshake. -/
 private def Internal.Session.toStream (session : Internal.Session α) : Stream α := ⟨session⟩
 
-end TLS
+end Culvert

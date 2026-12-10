@@ -41,10 +41,10 @@ jobs:
     container: ${{ matrix.container }}
     # Job-wide, so every Lake invocation builds with the same traced flags.
     env:
-      TLS_STREAM_WERROR: '1'
-      TLS_TEST_SANITIZE: '1'
+      CULVERT_WERROR: '1'
+      CULVERT_TEST_SANITIZE: '1'
       # The engine test fails unless it runs against this OpenSSL major version.
-      TLS_TEST_OPENSSL_MAJOR: ${{ matrix.openssl_major }}
+      CULVERT_TEST_OPENSSL_MAJOR: ${{ matrix.openssl_major }}
     steps:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -67,9 +67,9 @@ jobs:
           echo "pkg-config openssl: $version"
           openssl version
           case "$version" in
-            "$TLS_TEST_OPENSSL_MAJOR".*) ;;
+            "$CULVERT_TEST_OPENSSL_MAJOR".*) ;;
             *)
-              echo "::error::expected OpenSSL major version '$TLS_TEST_OPENSSL_MAJOR', but pkg-config found $version"
+              echo "::error::expected OpenSSL major version '$CULVERT_TEST_OPENSSL_MAJOR', but pkg-config found $version"
               exit 1
               ;;
           esac

@@ -2,13 +2,13 @@ module
 
 -- Everything here is private to the library, whose modules use `import all` to reach it.
 
-import all TLS.Internal.Async
-import all TLS.Internal.Engine
-import TLS.Transport
+import all Culvert.Internal.Async
+import all Culvert.Internal.Engine
+import Culvert.Transport
 import Std.Sync.CancellationContext
 import Std.Sync.Mutex
 
-namespace TLS.Internal
+namespace Culvert.Internal
 
 open Std.Async
 
@@ -559,7 +559,7 @@ def Session.shutdown (s : Session α) : Async Unit := do
   s.kick
   awaitReply reply
 
-/-- Commit `TLS.Error.closed` as the session's result, unless it has already ended, and
+/-- Commit `Culvert.Error.closed` as the session's result, unless it has already ended, and
 return the rest of `close` to run outside any lock the caller holds. The commit takes only
 the session's lock. -/
 def Session.beginClose (s : Session α) : BaseIO (IO Unit) := s.commitAbort closedError
@@ -567,4 +567,4 @@ def Session.beginClose (s : Session α) : BaseIO (IO Unit) := s.commitAbort clos
 /-- Abort the session: close the transport and fail pending operations. Idempotent. -/
 def Session.close (s : Session α) : IO Unit := do (← s.beginClose)
 
-end TLS.Internal
+end Culvert.Internal

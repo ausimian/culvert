@@ -4,7 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "../native/tls_shim.h"
+#include "../native/culvert_shim.h"
 
 #include <assert.h>
 #include <openssl/crypto.h>
@@ -99,7 +99,7 @@ static size_t client_to_server(lean_object *client, BIO *network)
 {
     size_t drains = 0;
     for (;;) {
-        lean_object *bytes = take(tls_stream_drain(client));
+        lean_object *bytes = take(culvert_drain(client));
         size_t size = lean_sarray_size(bytes);
         if (size == 0) {
             lean_dec(bytes);
@@ -126,7 +126,7 @@ static void server_to_client(lean_object *client, BIO *network)
         size_t count;
         assert(BIO_read_ex(network, data, sizeof(data), &count) == 1);
         lean_object *bytes = array(data, count);
-        assert(lean_unbox(take(tls_stream_feed(client, bytes, 0))) == count);
+        assert(lean_unbox(take(culvert_feed(client, bytes, 0))) == count);
         lean_dec(bytes);
     }
 }
@@ -137,7 +137,7 @@ static int handshake(lean_object *client, SSL *server, BIO *network)
     for (unsigned i = 0; i < 32 && !(client_done && server_done); ++i) {
         if (!client_done) {
             ERR_raise(ERR_LIB_USER, 1);
-            lean_object *result = tls_stream_handshake(client);
+            lean_object *result = culvert_handshake(client);
             if (lean_io_result_is_error(result)) {
                 lean_dec(result);
                 client_to_server(client, network);
@@ -170,7 +170,7 @@ static void round_trip(lean_object *client, SSL *server, BIO *network)
 {
     const unsigned char payload[16384] = "memory BIO";
     lean_object *bytes = array(payload, sizeof(payload));
-    lean_object *step = take(tls_stream_write(client, bytes, 0));
+    lean_object *step = take(culvert_write(client, bytes, 0));
     assert(lean_unbox(lean_ctor_get(step, 0)) == TLS_DONE);
     assert(lean_unbox(lean_ctor_get(step, 1)) == sizeof(payload));
     lean_dec(step);
@@ -184,7 +184,7 @@ static void round_trip(lean_object *client, SSL *server, BIO *network)
     assert(SSL_write_ex(server, received, count, &count) == 1);
     server_to_client(client, network);
 
-    step = take(tls_stream_read(client));
+    step = take(culvert_read(client));
     assert(lean_unbox(lean_ctor_get(step, 0)) == TLS_DONE);
     bytes = lean_ctor_get(step, 2);
     assert(lean_sarray_size(bytes) == sizeof(payload));
@@ -206,14 +206,14 @@ static void exchange(lean_object *client, SSL_CTX *ctx, int trusted)
         round_trip(client, server, network);
         assert(SSL_shutdown(server) == 0);
         server_to_client(client, network);
-        assert(status(tls_stream_read(client)) == TLS_CLEAN_EOF);
-        assert(status(tls_stream_shutdown(client)) == TLS_DONE);
+        assert(status(culvert_read(client)) == TLS_CLEAN_EOF);
+        assert(status(culvert_shutdown(client)) == TLS_DONE);
         client_to_server(client, network);
         assert(SSL_shutdown(server) == 1);
     }
 
-    lean_dec(take(tls_stream_dispose(client)));
-    lean_dec(take(tls_stream_dispose(client)));
+    lean_dec(take(culvert_dispose(client)));
+    lean_dec(take(culvert_dispose(client)));
     lean_dec(client);
     SSL_free(server);
     BIO_free(network);
@@ -236,9 +236,9 @@ static void use_after_dispose(lean_object *client)
 {
     lean_object *bytes = array((const unsigned char *)"x", 1);
     lean_object *results[] = {
-        tls_stream_handshake(client), tls_stream_read(client), tls_stream_write(client, bytes, 0),
-        tls_stream_shutdown(client), tls_stream_feed(client, bytes, 0), tls_stream_drain(client),
-        tls_stream_end_input(client),
+        culvert_handshake(client), culvert_read(client), culvert_write(client, bytes, 0),
+        culvert_shutdown(client), culvert_feed(client, bytes, 0), culvert_drain(client),
+        culvert_end_input(client),
     };
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i) {
         assert(failure_kind(results[i]) == TLS_FAIL_CLOSED);
@@ -254,13 +254,13 @@ static void allocation_failures(lean_object *identity, uint8_t is_ip, lean_objec
     for (long n = 0;; ++n) {
         assert(n < 100000);
         countdown = n;
-        lean_object *result = tls_stream_create(identity, is_ip, ca);
+        lean_object *result = culvert_create(identity, is_ip, ca);
         int failed = countdown < 0;
         countdown = -1;
         /* OpenSSL survives some failed allocations. */
         if (lean_io_result_is_ok(result)) {
             lean_object *client = take(result);
-            lean_dec(take(tls_stream_dispose(client)));
+            lean_dec(take(culvert_dispose(client)));
             lean_dec(client);
         } else {
             assert(failed && failure_kind(result) == TLS_FAIL_INTERNAL);
@@ -299,20 +299,20 @@ static void trust_allocation_failures(lean_object *host, lean_object *trust, con
         write_file(bundle, contents, size);
         countdown = n;
         realloc_failed = 0;
-        lean_object *result = tls_stream_create(host, 0, trust);
+        lean_object *result = culvert_create(host, 0, trust);
         int failed = countdown < 0;
         countdown = -1;
         /* OpenSSL survives some failed allocations. */
         if (lean_io_result_is_ok(result)) {
             lean_object *client = take(result);
-            lean_dec(take(tls_stream_dispose(client)));
+            lean_dec(take(culvert_dispose(client)));
             lean_dec(client);
         } else {
             enum tls_failure kind = failure_kind(result);
             assert(failed && (kind == TLS_FAIL_INTERNAL ||
                               (silent_realloc && realloc_failed && kind == TLS_FAIL_TRUST)));
             lean_dec(result);
-            exchange(take(tls_stream_create(host, 0, trust)), server, 1);
+            exchange(take(culvert_create(host, 0, trust)), server, 1);
         }
         if (!failed)
             return;
@@ -324,7 +324,7 @@ static void trust_allocation_failures(lean_object *host, lean_object *trust, con
 static void bad_bundle(lean_object *host, lean_object *system, const char *path)
 {
     lean_object *trust = lean_mk_string(path);
-    lean_object *result = tls_stream_create(host, 0, trust);
+    lean_object *result = culvert_create(host, 0, trust);
     assert(failure_kind(result) == TLS_FAIL_TRUST);
     lean_dec(result);
     lean_dec(trust);
@@ -332,15 +332,15 @@ static void bad_bundle(lean_object *host, lean_object *system, const char *path)
     assert(setenv("SSL_CERT_FILE", path, 1) == 0);
     for (unsigned i = 0; i < 2; ++i) {
         unsigned before = system_loads;
-        lean_object *client = take(tls_stream_create(host, 0, system));
+        lean_object *client = take(culvert_create(host, 0, system));
         assert(system_loads == before + 1);
-        lean_dec(take(tls_stream_dispose(client)));
+        lean_dec(take(culvert_dispose(client)));
         lean_dec(client);
     }
 }
 
 /* Report the OpenSSL headers and library in use, and fail unless their major versions agree
-   with each other and with TLS_TEST_OPENSSL_MAJOR when it is set. CI sets it so that a leg
+   with each other and with CULVERT_TEST_OPENSSL_MAJOR when it is set. CI sets it so that a leg
    cannot silently build against another OpenSSL. */
 static void check_openssl_version(void)
 {
@@ -353,7 +353,7 @@ static void check_openssl_version(void)
                 library);
         exit(1);
     }
-    const char *expected = getenv("TLS_TEST_OPENSSL_MAJOR");
+    const char *expected = getenv("CULVERT_TEST_OPENSSL_MAJOR");
     if (expected && *expected) {
         char *end;
         unsigned long major = strtoul(expected, &end, 10);
@@ -383,11 +383,11 @@ int main(int argc, char **argv)
     lean_object *system = lean_mk_string("");
     lean_object *ca = lean_mk_string(argv[1]);
     lean_object *other_ca = lean_mk_string(argv[4]);
-    exchange(take(tls_stream_create(host, 0, ca)), ctx, 1);
-    exchange(take(tls_stream_create(host, 0, system)), ctx, 1);
-    exchange(take(tls_stream_create(host, 0, other_ca)), ctx, 0);
-    exchange(take(tls_stream_create(host, 0, ca)), ctx, 1);
-    exchange(take(tls_stream_create(host, 0, system)), ctx, 1);
+    exchange(take(culvert_create(host, 0, ca)), ctx, 1);
+    exchange(take(culvert_create(host, 0, system)), ctx, 1);
+    exchange(take(culvert_create(host, 0, other_ca)), ctx, 0);
+    exchange(take(culvert_create(host, 0, ca)), ctx, 1);
+    exchange(take(culvert_create(host, 0, system)), ctx, 1);
     assert(pem_loads == 2 && system_loads == 1);
 
     /* The CA file is cached, so only the session itself allocates. */
@@ -397,18 +397,18 @@ int main(int argc, char **argv)
     lean_dec(ip);
     assert(pem_loads == 2);
 
-    lean_object *client = take(tls_stream_create(host, 0, ca));
-    lean_dec(take(tls_stream_dispose(client)));
+    lean_object *client = take(culvert_create(host, 0, ca));
+    lean_dec(take(culvert_dispose(client)));
     use_after_dispose(client);
     lean_dec(client);
 
     assert(remove(argv[1]) == 0);
-    lean_object *missing = tls_stream_create(host, 0, ca);
+    lean_object *missing = culvert_create(host, 0, ca);
     assert(failure_kind(missing) == TLS_FAIL_TRUST);
     lean_dec(missing);
     assert(rename(argv[4], argv[1]) == 0);
-    exchange(take(tls_stream_create(host, 0, ca)), ctx, 0);
-    exchange(take(tls_stream_create(host, 0, system)), ctx, 0);
+    exchange(take(culvert_create(host, 0, ca)), ctx, 0);
+    exchange(take(culvert_create(host, 0, system)), ctx, 0);
     assert(system_loads == 2);
 
     /* Load a bundle through a path, then as the system store with a CA directory. */

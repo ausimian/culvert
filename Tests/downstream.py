@@ -89,52 +89,52 @@ def main():
     root = Path(__file__).resolve().parents[1]
     lake = root / ".lake"
     before = snapshot(lake)
-    with tempfile.TemporaryDirectory(prefix="tls-stream-downstream-") as temp:
-        package = Path(temp) / "tls-stream"
+    with tempfile.TemporaryDirectory(prefix="culvert-downstream-") as temp:
+        package = Path(temp) / "culvert"
         copy_sources(root, package)
         directory = Path(temp) / "smoke"
         directory.mkdir()
         shutil.copyfile(root / "lean-toolchain", directory / "lean-toolchain")
         (directory / "lakefile.lean").write_text(
             "import Lake\nopen Lake DSL\npackage smoke\n"
-            f"require «tls-stream» from {json.dumps(str(package), ensure_ascii=False)}\n"
+            f"require culvert from {json.dumps(str(package), ensure_ascii=False)}\n"
             "lean_exe smoke where\n  root := `Main\n"
             "lean_lib Hidden where\n  roots := #[`Hidden, `HiddenModule]\n"
         )
-        # `TLS.Internal` is private to the library. Neither a plain file nor a module can
+        # `Culvert.Internal` is private to the library. Neither a plain file nor a module can
         # reach it, even by importing an internal module directly.
-        (directory / "Hidden.lean").write_text("""import TLS.Http
-import TLS.Internal.Driver
+        (directory / "Hidden.lean").write_text("""import Culvert.Http
+import Culvert.Internal.Driver
 
-example := @TLS.Stream.upgrade
+example := @Culvert.Stream.upgrade
 
-/-- error: Unknown identifier `TLS.Internal.Session.openSession` -/
+/-- error: Unknown identifier `Culvert.Internal.Session.openSession` -/
 #guard_msgs in
-#check TLS.Internal.Session.openSession
+#check Culvert.Internal.Session.openSession
 
-/-- error: Unknown identifier `TLS.Internal.fork` -/
+/-- error: Unknown identifier `Culvert.Internal.fork` -/
 #guard_msgs in
-#check TLS.Internal.fork
+#check Culvert.Internal.fork
 """)
         (directory / "HiddenModule.lean").write_text("""module
 
-import TLS
-import TLS.Internal.Engine
+import Culvert
+import Culvert.Internal.Engine
 
-example := @TLS.Stream.upgrade
+example := @Culvert.Stream.upgrade
 
-/-- error: Unknown identifier `TLS.Internal.Engine.dispose` -/
+/-- error: Unknown identifier `Culvert.Internal.Engine.dispose` -/
 #guard_msgs in
-#check TLS.Internal.Engine.dispose
+#check Culvert.Internal.Engine.dispose
 
-/-- error: Unknown identifier `TLS.Internal.OpenSSL.handshake` -/
+/-- error: Unknown identifier `Culvert.Internal.OpenSSL.handshake` -/
 #guard_msgs in
-#check TLS.Internal.OpenSSL.handshake
+#check Culvert.Internal.OpenSSL.handshake
 """)
-        (directory / "Main.lean").write_text("""import TLS.Http
+        (directory / "Main.lean").write_text("""import Culvert.Http
 open Std.Async
 
-instance : TLS.Transport (IO.Ref Bool) where
+instance : Culvert.Transport (IO.Ref Bool) where
   recv? := fun _ _ => pure none
   sendAll := fun _ _ => pure ()
   shutdown := fun _ => pure ()
@@ -143,22 +143,22 @@ instance : TLS.Transport (IO.Ref Bool) where
 def main : IO Unit := do
   let closed ← IO.mkRef false
   let verified ← try
-    let socket ← (TLS.Stream.upgrade closed { peer := .ip "invalid IP" }).block
+    let socket ← (Culvert.Stream.upgrade closed { peer := .ip "invalid IP" }).block
     socket.close
     pure false
   catch err =>
-    match TLS.Error.ofIOError? err with
+    match Culvert.Error.ofIOError? err with
     | some (.invalidArgument _) => closed.get
     | _ => pure false
   unless verified do
     throw (IO.userError "expected native certificate identity rejection and transport cleanup")
   let missing ← try
-    let socket ← (TLS.Stream.upgrade closed
-      { peer := .dns "localhost", trust := .pemFile "/nonexistent/tls-stream-ca.pem" }).block
+    let socket ← (Culvert.Stream.upgrade closed
+      { peer := .dns "localhost", trust := .pemFile "/nonexistent/culvert-ca.pem" }).block
     socket.close
     pure false
   catch err =>
-    pure (TLS.Error.ofIOError? err matches some (.trustStore _))
+    pure (Culvert.Error.ofIOError? err matches some (.trustStore _))
   unless missing do
     throw (IO.userError "expected a trust store error for a missing CA file")
 
@@ -176,7 +176,7 @@ def main : IO Unit := do
         # cache or this checkout's `.lake/cache`, and reads it by default.
         env["LAKE_CACHE_DIR"] = ""
         # Build the shim as a consumer would, even when called from a strict build.
-        env.pop("TLS_STREAM_WERROR", None)
+        env.pop("CULVERT_WERROR", None)
         subprocess.run(["lake", "build", "smoke", "Hidden"], check=True, cwd=directory, env=env)
         subprocess.run(["lake", "exe", "smoke"], check=True, cwd=directory, env=env)
     if snapshot(lake) != before:

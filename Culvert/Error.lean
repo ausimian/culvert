@@ -2,9 +2,9 @@ module
 
 public section
 
-namespace TLS
+namespace Culvert
 
-/-- The operation that a `TLS.Error` refers to. -/
+/-- The operation that a `Culvert.Error` refers to. -/
 inductive Operation where
   /-- Opening the TCP connection. -/
   | connect
@@ -48,7 +48,7 @@ end Operation
 `IO.Error`: convert with `toIOError`, and recover the structured error with `ofIOError?`.
 
 Errors from the underlying transport, such as a refused TCP connection or a reset socket,
-are not `TLS.Error`s. They pass through unchanged, and `ofIOError?` returns `none` for them.
+are not `Culvert.Error`s. They pass through unchanged, and `ofIOError?` returns `none` for them.
 A stream that fails keeps its first error, so later operations on it raise the same error:
 a receive after a shutdown timeout reports `timeout .shutdown`, and a receive after a
 transport failure reports that transport error. -/
@@ -88,7 +88,7 @@ inductive Error where
   `detail` holds OpenSSL's error queue, if any. -/
   | truncated (detail : String)
   /-- An internal invariant failed, a native allocation failed, or the transport broke the
-  `TLS.Transport` contract. -/
+  `Culvert.Transport` contract. -/
   | internal (detail : String)
   deriving DecidableEq, Repr, Inhabited
 
@@ -130,10 +130,10 @@ private def tag : Error → String
   | .truncated _ => "truncated"
   | .internal _ => "internal"
 
-private def marker : String := " [TLS.Error."
+private def marker : String := " [Culvert.Error."
 
 /-- The text of the raised `IO.Error`: `message`, then a tag naming the constructor and its
-non-text fields, as in `TLS handshake timed out [TLS.Error.timeout .handshake]`. -/
+non-text fields, as in `TLS handshake timed out [Culvert.Error.timeout .handshake]`. -/
 protected def toString (e : Error) : String := s!"{e.message}{marker}{e.tag}]"
 
 instance : ToString Error := ⟨Error.toString⟩
@@ -166,7 +166,7 @@ private def ofTag? (tag : String) : Option (String → Error) :=
     | _ => none
   | _ => none
 
-/-- Recover the `TLS.Error` that this library raised as `error`. Returns `none` for any other
+/-- Recover the `Culvert.Error` that this library raised as `error`. Returns `none` for any other
 error, including transport errors that a TLS operation passed through.
 
 Decoding is exact: it succeeds only when `error` is `IO.userError` with precisely the text
@@ -191,4 +191,4 @@ def ofIOError? : IO.Error → Option Error
   | _ => none
 
 end Error
-end TLS
+end Culvert

@@ -2,7 +2,7 @@ module
 
 -- Everything here is private to the library, whose modules use `import all` to reach it.
 
-namespace TLS.Internal.OpenSSL
+namespace Culvert.Internal.OpenSSL
 
 /-- A native OpenSSL client session paired with an in-memory BIO for ciphertext. -/
 opaque Session : NonemptyType
@@ -22,43 +22,43 @@ structure Result where
 /-- Create a client session that verifies `identity` as an IP address when `isIp`
 is set, and otherwise as a DNS name that is also sent via SNI. An empty `caFile`
 selects the system trust store. -/
-@[extern "tls_stream_create"]
+@[extern "culvert_create"]
 opaque create (identity : @& String) (isIp : Bool) (caFile : @& String) : IO Handle
 
 /-- Advance the client handshake. -/
-@[extern "tls_stream_handshake"]
+@[extern "culvert_handshake"]
 opaque handshake (session : @& Handle) : IO Result
 
 /-- Decrypt up to 16384 bytes of plaintext from the ciphertext fed so far. -/
-@[extern "tls_stream_read"]
+@[extern "culvert_read"]
 opaque read (session : @& Handle) : IO Result
 
 /-- Encrypt up to 16384 bytes of `bytes` starting at `offset`, which must be less than
 its size. -/
-@[extern "tls_stream_write"]
+@[extern "culvert_write"]
 opaque write (session : @& Handle) (bytes : @& ByteArray) (offset : USize) : IO Result
 
 /-- Send close_notify, or advance a shutdown already in progress. -/
-@[extern "tls_stream_shutdown"]
+@[extern "culvert_shutdown"]
 opaque shutdown (session : @& Handle) : IO Result
 
 /-- Pass ciphertext from `offset`, which must be less than the size of `bytes`, to the
 session. Returns the number of bytes accepted, which is 0 when the BIO is full. -/
-@[extern "tls_stream_feed"]
+@[extern "culvert_feed"]
 opaque feed (session : @& Handle) (bytes : @& ByteArray) (offset : USize) : IO Nat
 
 /-- Take all ciphertext waiting to be sent to the peer. Empty if none is pending. -/
-@[extern "tls_stream_drain"]
+@[extern "culvert_drain"]
 opaque drain (session : @& Handle) : IO ByteArray
 
 /-- Mark the end of incoming ciphertext after the transport reaches EOF. -/
-@[extern "tls_stream_end_input"]
+@[extern "culvert_end_input"]
 opaque endInput (session : @& Handle) : IO Unit
 
 /-- Free the native session immediately. Calls on one handle, including this one, must not
 overlap. A later `dispose` does nothing, and any other later operation on the handle fails
 with the shim's `TLS_FAIL_CLOSED` kind instead of using the freed session. -/
-@[extern "tls_stream_dispose"]
+@[extern "culvert_dispose"]
 opaque dispose (session : @& Handle) : BaseIO Unit
 
-end TLS.Internal.OpenSSL
+end Culvert.Internal.OpenSSL

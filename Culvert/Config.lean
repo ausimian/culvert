@@ -2,7 +2,7 @@ module
 
 public section
 
-namespace TLS
+namespace Culvert
 
 /-- The certificate identity to authenticate, independently of the transport address. -/
 inductive PeerIdentity where
@@ -47,4 +47,4 @@ structure ClientConfig extends ClientSettings where
   peer : PeerIdentity
   deriving Repr
 
-end TLS
+end Culvert

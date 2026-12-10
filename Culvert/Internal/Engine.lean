@@ -2,11 +2,11 @@ module
 
 -- Everything here is private to the library, whose modules use `import all` to reach it.
 
-import TLS.Config
-import TLS.Error
-import all TLS.Internal.OpenSSL
+import Culvert.Config
+import Culvert.Error
+import all Culvert.Internal.OpenSSL
 
-namespace TLS.Internal.Engine
+namespace Culvert.Internal.Engine
 
 /-- A native TLS client session. -/
 abbrev Handle := OpenSSL.Handle
@@ -34,7 +34,7 @@ private def decode (r : OpenSSL.Result) : IO Step :=
   | 4 => pure .shutdownSent
   | _ => throw (Error.internal "engine returned an invalid status").toIOError
 
-/-- Convert a shim failure into a `TLS.Error`. The shim raises `IO.Error.otherError` with
+/-- Convert a shim failure into a `Culvert.Error`. The shim raises `IO.Error.otherError` with
 its `tls_failure` kind in the low byte of the code and, for a verification failure, the
 `X509_V_*` result above it. An unexpected EOF during the handshake is a handshake failure,
 not a truncation, and a call on a disposed handle reports the session as closed. Other
@@ -94,7 +94,7 @@ def drain (h : Handle) : IO ByteArray := native .write (OpenSSL.drain h)
 def endInput (h : Handle) : IO Unit := native .read (OpenSSL.endInput h)
 
 /-- Free the native session. It must not overlap another call on the handle. Later
-operations on the handle raise `TLS.Error.closed`, and a later `dispose` does nothing. -/
+operations on the handle raise `Culvert.Error.closed`, and a later `dispose` does nothing. -/
 def dispose := OpenSSL.dispose
 
-end TLS.Internal.Engine
+end Culvert.Internal.Engine

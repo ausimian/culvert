@@ -4,7 +4,7 @@ public import Std.Async.TCP
 
 public section
 
-namespace TLS
+namespace Culvert
 
 open Std.Async
 
@@ -30,4 +30,4 @@ instance : Transport TCP.Socket.Client where
   shutdown := TCP.Socket.Client.shutdown
   close := TCP.Socket.Client.close
 
-end TLS
+end Culvert
