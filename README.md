@@ -94,7 +94,7 @@ The loopback suite generates disposable certificates. It tests TLS 1.2 and 1.3, 
 ## Lint
 
 ```sh
-lake lint TLS TLS.Http TLS.Internal.OpenSSL TLS.Internal.Engine TLS.Internal.Async TLS.Internal.Driver
+lake lint
 ```
 
-The library builds with `linter.missingDocs` enabled, so public definitions, types, classes, constructors, and fields need docstrings. The declarations in `TLS.Internal` are private, so the linter does not require them to have docstrings. It does not check instances or theorems either. `lake lint` runs Lake’s builtin linters over the named modules and their public imports and fails on any warning they report. It does not follow private imports, so the internal modules must be named. Without arguments it covers only `TLS`, which does not import `TLS.Http`. CI runs it after the tests.
+The library builds with `linter.missingDocs` enabled, so public definitions, types, classes, constructors, and fields need docstrings. The declarations in `TLS.Internal` are private, so the linter does not require them to have docstrings. It does not check instances or theorems either. `lake lint` runs the package’s lint driver, which lists every module the `TLS` library’s globs select and runs Lake’s builtin linters over all of them. It fails on any warning they report. Lake’s builtin lint covers only the modules it is given and their public imports, so the driver names each module, and a new module is checked even if nothing imports it. To lint particular modules, name them with `lake lint --builtin-only TLS.Http`. The driver runs a separate `lake lint`, so it does not see Lake options given before `--`, such as `--no-build` or `--linters`. Pass lint options after `lake lint --`, as in `lake lint -- --linters=-linter.unusedVariables`, or give them with `--builtin-only` and the modules to lint. CI runs `lake lint` after the tests.
