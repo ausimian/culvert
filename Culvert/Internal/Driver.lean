@@ -307,11 +307,15 @@ private def Session.feed (s : Session α) (m : Machine) : IO Machine := do
     return { m with input := ByteArray.empty, inputOffset := 0, inputGen := m.inputGen + 1 }
   return { m with inputOffset := offset, inputGen := m.inputGen + 1 }
 
-private def skipEmpty (data : Array ByteArray) (index : Nat) : Nat :=
-  if h : index < data.size then
-    if data[index].isEmpty then skipEmpty data (index + 1) else index
-  else index
-termination_by data.size - index
+/-- Skip up to `limit` consecutive empty buffers so empty chunks do not waste driver steps,
+while keeping large all-empty batches bounded by the driver's burst and close checks. -/
+private def skipEmpty (data : Array ByteArray) (index limit : Nat) : Nat :=
+  match limit with
+  | 0 => index
+  | limit + 1 =>
+    if h : index < data.size then
+      if data[index].isEmpty then skipEmpty data (index + 1) limit else index
+    else index
 
 private def Session.advance (s : Session α) (st : Shared) (m : Machine)
     (halfClose : Async Unit) : Async (Option Machine) := do
@@ -336,10 +340,12 @@ private def Session.advance (s : Session α) (st : Shared) (m : Machine)
   | .open =>
     let write := st.writes[0]?
     let m := match write with
-      | some req => { m with writeIndex := skipEmpty req.data m.writeIndex }
+      | some req => { m with writeIndex := skipEmpty req.data m.writeIndex 64 }
       | none => m
     let data := write.bind (·.data[m.writeIndex]?)
-    if data.isNone && write.isSome && !m.sending then
+    if let some bytes := data then
+      if bytes.isEmpty then return some m
+    else if write.isSome && !m.sending then
       s.finishWrite
       return some { m with writeIndex := 0, writeOffset := 0 }
     if write.isNone && st.shutdown.isSome && !m.read.blocksOtherIO then

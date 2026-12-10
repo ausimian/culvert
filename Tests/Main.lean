@@ -453,7 +453,7 @@ private def samples : List Culvert.Error :=
 
 -- Public config types derive DecidableEq (hence BEq) and Inhabited.
 #guard (default : Culvert.ClientSettings) == ({} : Culvert.ClientSettings)
-#guard decide ((default : Culvert.ClientConfig) = { peer := .dns "" })
+#guard decide ((default : Culvert.ClientConfig) = { peer := default })
 #guard (Culvert.PeerIdentity.dns "a" != .ip "127.0.0.1")
 #guard (Culvert.TrustStore.system != .pemFile "ca.pem")
 
