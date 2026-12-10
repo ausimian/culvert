@@ -10,7 +10,7 @@ inductive PeerIdentity where
   | dns (name : String)
   /-- A numeric IPv4 or IPv6 address without brackets or a zone identifier. -/
   | ip (address : String)
-  deriving Inhabited, Repr
+  deriving DecidableEq, Repr, Inhabited
 
 /-- Trusted certificate authorities for client verification. -/
 inductive TrustStore where
@@ -18,7 +18,7 @@ inductive TrustStore where
   | system
   /-- A PEM file containing trusted certificate authorities. Replaces default paths. -/
   | pemFile (path : System.FilePath)
-  deriving Inhabited, Repr
+  deriving DecidableEq, Repr, Inhabited
 
 /-- TLS client settings other than the peer identity: the trust store and deadlines.
 `Socket.connectHost` takes these and authenticates the hostname it resolves. Timeouts must
@@ -37,7 +37,7 @@ structure ClientSettings where
   alerts. It starts at the first call; concurrent calls share it, so they can wait less.
   On expiry the stream is aborted and its transport closed. -/
   shutdownTimeoutMs : UInt32 := 5000
-  deriving Repr
+  deriving DecidableEq, Repr, Inhabited
 
 /-- Authenticated TLS client settings: the `ClientSettings` plus the identity the server
 must prove. Fields of both can be given together, as in
@@ -45,6 +45,6 @@ must prove. Fields of both can be given together, as in
 structure ClientConfig extends ClientSettings where
   /-- The identity the server certificate must match. -/
   peer : PeerIdentity
-  deriving Repr
+  deriving DecidableEq, Repr, Inhabited
 
 end Culvert

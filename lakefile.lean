@@ -172,8 +172,8 @@ target culvertNative pkg : Dynlib := do
 
 @[default_target]
 lean_lib Culvert where
-  globs := #[.submodules `Culvert, .one `Culvert]
-  leanOptions := #[⟨`linter.missingDocs, true⟩]
+  globs := #[.andSubmodules `Culvert]
+  leanOptions := #[⟨`linter.missingDocs, true⟩, ⟨`autoImplicit, false⟩]
   precompileModules := true
   moreLinkLibs := #[culvertNative]
 

@@ -39,8 +39,17 @@ private def name : Operation → String
   | .write => "write"
   | .shutdown => "shutdown"
 
-private def ofName? (name : String) : Option Operation :=
-  [Operation.connect, .dnsLookup, .handshake, .read, .write, .shutdown].find? (·.name == name)
+private def ofName? : String → Option Operation
+  | "connect" => some .connect
+  | "dnsLookup" => some .dnsLookup
+  | "handshake" => some .handshake
+  | "read" => some .read
+  | "write" => some .write
+  | "shutdown" => some .shutdown
+  | _ => none
+
+private theorem ofName?_name (op : Operation) : ofName? op.name = some op := by
+  cases op <;> rfl
 
 end Operation
 

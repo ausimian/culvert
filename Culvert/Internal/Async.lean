@@ -17,7 +17,7 @@ abbrev Reply (α : Type) := IO.Promise (Except IO.Error α)
 def fork (action : Async Unit) : Async Unit := background (t := AsyncTask) action
 
 /-- Run `action` and resolve `reply` with its result or error. -/
-def complete (action : Async α) (reply : Reply α) : Async Unit := do
+def complete {α : Type} (action : Async α) (reply : Reply α) : Async Unit := do
   let result ← try
     pure (.ok (← action))
   catch error =>
@@ -25,11 +25,11 @@ def complete (action : Async α) (reply : Reply α) : Async Unit := do
   reply.resolve result
 
 /-- Wait for `reply`, returning its result or rethrowing its error. -/
-def awaitReply (reply : Reply α) : Async α :=
+def awaitReply {α : Type} (reply : Reply α) : Async α :=
   Async.ofPromise (pure reply)
 
 /-- Race an operation that can be explicitly aborted by its caller. -/
-def awaitDeadline (reply : Reply α) (ms : UInt32) (operation : Operation)
+def awaitDeadline {α : Type} (reply : Reply α) (ms : UInt32) (operation : Operation)
     (cancel : Option Std.CancellationContext := none) : Async α := do
   let timer ← Sleep.mk (Int.ofNat ms.toNat |> Std.Time.Millisecond.Offset.ofInt)
   let completion : Selector (Except IO.Error α) := {

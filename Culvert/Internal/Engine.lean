@@ -39,7 +39,7 @@ its `tls_failure` kind in the low byte of the code and, for a verification failu
 `X509_V_*` result above it. An unexpected EOF during the handshake is a handshake failure,
 not a truncation, and a call on a disposed handle reports the session as closed. Other
 errors pass through. -/
-private def native (operation : Operation) (action : IO α) : IO α :=
+private def native {α : Type} (operation : Operation) (action : IO α) : IO α :=
   try action catch
     | .otherError code detail =>
       let code := code.toNat
@@ -60,7 +60,7 @@ def create (config : ClientConfig) : IO Handle := do
   let (name, ip) := match config.peer with
     | .dns name => (name, false)
     | .ip address => (address, true)
-  if !ip && (name.isEmpty || !name.toList.all (fun c =>
+  if !ip && (name.isEmpty || !name.all (fun c =>
       c.toNat < 128 && (c.isAlphanum || c == '-' || c == '.'))) then
     throw (Error.invalidArgument "requires an ASCII DNS name").toIOError
   let ca ← match config.trust with

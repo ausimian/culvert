@@ -20,6 +20,8 @@ structure Stream (α : Type) where
 
 namespace Stream
 
+variable {α : Type}
+
 /-- Take ownership of a connected byte transport and authenticate the peer. On any
 failure the transport is closed. Stop all raw I/O before calling this function. A rejected
 certificate raises `Culvert.Error.verification`, and an expired handshake deadline raises
@@ -66,6 +68,6 @@ end Stream
 
 /-- The stream for a session that `Session.openSession` returned. For `Connection`, which
 opens its session directly so that `close` can reach it during the handshake. -/
-private def Internal.Session.toStream (session : Internal.Session α) : Stream α := ⟨session⟩
+private def Internal.Session.toStream {α : Type} (session : Internal.Session α) : Stream α := ⟨session⟩
 
 end Culvert

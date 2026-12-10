@@ -28,7 +28,7 @@ structure Connection where
 
 namespace Connection
 
-private def atomic (s : Connection) (action : Std.AtomicT Phase IO α) : IO α :=
+private def atomic {α : Type} (s : Connection) (action : Std.AtomicT Phase IO α) : IO α :=
   s.phase.atomically action
 
 /-- Open a TCP connection in plaintext mode. The connect deadline `timeoutMs` must be
@@ -38,7 +38,7 @@ def connect (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
   let tcp ← Socket.connectTCP addr timeoutMs cancel
   return ⟨tcp, ← Std.Mutex.new (.plain 0)⟩
 
-private def withPlain (s : Connection) (action : Async α) : Async α := do
+private def withPlain {α : Type} (s : Connection) (action : Async α) : Async α := do
   let enter : IO Unit := s.atomic do
     match ← get with
     | .plain active => set (Phase.plain (active + 1))

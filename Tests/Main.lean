@@ -1,7 +1,8 @@
 module
 
 import Culvert.Http
--- `#guard` evaluates the error codec at compile time.
+-- `#guard` evaluates the error codec and config instances at compile time.
+meta import Culvert.Config
 meta import Culvert.Error
 -- The tests use internal seams, which are private to the library.
 import all Culvert.Connection
@@ -61,6 +62,8 @@ private def closeHandshake (tls : Culvert.Socket) : Async Unit := do
 
 private def echo (tls : Culvert.Socket) : Async Unit := do
   let payload := "lean tls".toUTF8
+  -- Empty-only batches finish without writing ciphertext or counting toward driver bursts.
+  tls.sendAll (Array.replicate 100 ByteArray.empty)
   -- This also verifies that the optional adapter compiles and uses TLS.
   Std.Http.Transport.sendAll tls #[payload.extract 0 2, ByteArray.empty, payload.extract 2 8]
   let received ← readExactly (Std.Http.Transport.recv tls) payload.size
@@ -447,6 +450,12 @@ private def samples : List Culvert.Error :=
     IO.userError "TLS handshake failed [Culvert.Error.verification x]",
     IO.userError "TLS handshake timed out [Culvert.Error.timeout handshake]"].all
   (Culvert.Error.ofIOError? · |>.isNone)
+
+-- Public config types derive DecidableEq (hence BEq) and Inhabited.
+#guard (default : Culvert.ClientSettings) == ({} : Culvert.ClientSettings)
+#guard decide ((default : Culvert.ClientConfig) = { peer := .dns "" })
+#guard (Culvert.PeerIdentity.dns "a" != .ip "127.0.0.1")
+#guard (Culvert.TrustStore.system != .pemFile "ca.pem")
 
 -- connectHost authenticates its host, so it must not accept a peer it would ignore.
 #guard_msgs (drop info) in
