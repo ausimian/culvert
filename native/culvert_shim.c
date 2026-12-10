@@ -482,8 +482,9 @@ lean_obj_res culvert_end_input(b_lean_obj_arg handle)
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+/* Implements BaseIO Unit: EIO Empty erases the IO result wrapper and returns Unit. */
 lean_obj_res culvert_dispose(b_lean_obj_arg handle)
 {
     dispose(lean_get_external_data(handle));
-    return lean_io_result_mk_ok(lean_box(0));
+    return lean_box(0);
 }

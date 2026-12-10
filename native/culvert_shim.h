@@ -19,7 +19,8 @@ enum tls_failure {
     TLS_FAIL_CLOSED
 };
 
-/* Object arguments are borrowed. Return values are owned Lean IO results. */
+/* Object arguments are borrowed. Return values are owned Lean IO results, except
+   culvert_dispose, which implements BaseIO Unit and returns lean_box(0) directly. */
 LEAN_EXPORT lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip,
                                           b_lean_obj_arg ca_file);
 LEAN_EXPORT lean_obj_res culvert_handshake(b_lean_obj_arg handle);

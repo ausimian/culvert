@@ -212,8 +212,8 @@ static void exchange(lean_object *client, SSL_CTX *ctx, int trusted)
         assert(SSL_shutdown(server) == 1);
     }
 
-    lean_dec(take(culvert_dispose(client)));
-    lean_dec(take(culvert_dispose(client)));
+    assert(culvert_dispose(client) == lean_box(0));
+    assert(culvert_dispose(client) == lean_box(0));
     lean_dec(client);
     SSL_free(server);
     BIO_free(network);
@@ -260,7 +260,7 @@ static void allocation_failures(lean_object *identity, uint8_t is_ip, lean_objec
         /* OpenSSL survives some failed allocations. */
         if (lean_io_result_is_ok(result)) {
             lean_object *client = take(result);
-            lean_dec(take(culvert_dispose(client)));
+            assert(culvert_dispose(client) == lean_box(0));
             lean_dec(client);
         } else {
             assert(failed && failure_kind(result) == TLS_FAIL_INTERNAL);
@@ -305,7 +305,7 @@ static void trust_allocation_failures(lean_object *host, lean_object *trust, con
         /* OpenSSL survives some failed allocations. */
         if (lean_io_result_is_ok(result)) {
             lean_object *client = take(result);
-            lean_dec(take(culvert_dispose(client)));
+            assert(culvert_dispose(client) == lean_box(0));
             lean_dec(client);
         } else {
             enum tls_failure kind = failure_kind(result);
@@ -334,7 +334,7 @@ static void bad_bundle(lean_object *host, lean_object *system, const char *path)
         unsigned before = system_loads;
         lean_object *client = take(culvert_create(host, 0, system));
         assert(system_loads == before + 1);
-        lean_dec(take(culvert_dispose(client)));
+        assert(culvert_dispose(client) == lean_box(0));
         lean_dec(client);
     }
 }
@@ -398,7 +398,7 @@ int main(int argc, char **argv)
     assert(pem_loads == 2);
 
     lean_object *client = take(culvert_create(host, 0, ca));
-    lean_dec(take(culvert_dispose(client)));
+    assert(culvert_dispose(client) == lean_box(0));
     use_after_dispose(client);
     lean_dec(client);
 
