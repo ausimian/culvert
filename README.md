@@ -21,10 +21,10 @@ Lake builds the C shim as a shared library and propagates it through the Lean li
 Pin the same toolchain in your project. Add the Lake dependency with a revision your GitHub account can access.
 
 ```lean
-require «tls-stream» from git "https://github.com/ausimian/tls-stream.git" @ "feat/client-tls"
+require «tls-stream» from git "https://github.com/ausimian/tls-stream.git" @ "main"
 ```
 
-Use a commit SHA in place of the branch to pin the source.
+Use a commit SHA in place of `main` to pin the source.
 
 ```lean
 import TLS
