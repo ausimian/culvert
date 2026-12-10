@@ -1,3 +1,7 @@
+module
+
+-- Everything here is private to the library, whose modules use `import all` to reach it.
+
 namespace TLS.Internal.OpenSSL
 
 /-- A native OpenSSL client session paired with an in-memory BIO for ciphertext. -/

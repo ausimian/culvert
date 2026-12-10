@@ -55,6 +55,8 @@ tls-stream/
 
 Root import `TLS` exports the public core but does not import `TLS.Http`. Consumers wanting the standard HTTP adapter import it explicitly.
 
+The library uses the Lean module system. Everything in `TLS.Internal` is private, and the public modules reach it through private `import all`. A dependent therefore cannot name an internal declaration, even if it imports an internal module directly. Only a module of its own that uses `import all` on an internal module could.
+
 ### How Lean packages work
 
 Lean uses **Lake**, its build and dependency manager, and normally **elan** to select the compiler toolchain. A package is a build/dependency unit, a library target groups Lean modules, and imports refer to module names rather than package names. Namespaces are independent of all three (although matching them is conventional).

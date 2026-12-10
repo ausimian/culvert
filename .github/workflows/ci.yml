@@ -78,4 +78,4 @@ jobs:
           auto-config: 'false'
           use-github-cache: 'false'
       - run: lake test
-      - run: lake lint TLS TLS.Http
+      - run: lake lint TLS TLS.Http TLS.Internal.OpenSSL TLS.Internal.Engine TLS.Internal.Async TLS.Internal.Driver

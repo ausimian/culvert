@@ -1,3 +1,7 @@
+module
+
+-- Everything here is private to the library, whose modules use `import all` to reach it.
+
 import Std.Async.Timer
 import Std.Sync.CancellationContext
 import TLS.Error

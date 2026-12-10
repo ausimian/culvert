@@ -1,6 +1,11 @@
-import TLS.Internal.Async
-import TLS.Stream
-import Std.Async.DNS
+module
+
+public import TLS.Stream
+public import Std.Async.DNS
+-- Private imports keep `TLS.Internal` out of the public API.
+import all TLS.Internal.Async
+
+public section
 
 namespace TLS
 

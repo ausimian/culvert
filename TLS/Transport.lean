@@ -1,4 +1,8 @@
-import Std.Async.TCP
+module
+
+public import Std.Async.TCP
+
+public section
 
 namespace TLS
 

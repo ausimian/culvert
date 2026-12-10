@@ -1,4 +1,13 @@
-import TLS.Internal.Driver
+module
+
+public import TLS.Config
+public import TLS.Transport
+public import Std.Async.Select
+public import Std.Sync.CancellationContext
+-- Private imports keep `TLS.Internal` out of the public API.
+import all TLS.Internal.Driver
+
+public section
 
 namespace TLS
 
@@ -15,7 +24,8 @@ namespace Stream
 failure the transport is closed. Stop all raw I/O before calling this function. A rejected
 certificate raises `TLS.Error.verification`, and an expired handshake deadline raises
 `TLS.Error.timeout .handshake`. -/
-def upgrade [Transport α] (transport : α) (config : ClientConfig)
+-- Lean cannot yet specialize a public function on code from a private import.
+@[nospecialize] def upgrade [Transport α] (transport : α) (config : ClientConfig)
     (initialCiphertext : ByteArray := ByteArray.empty)
     (cancel : Option Std.CancellationContext := none) : Async (Stream α) :=
   Stream.mk <$> Internal.Session.openSession transport config initialCiphertext cancel
@@ -56,6 +66,6 @@ end Stream
 
 /-- The stream for a session that `Session.openSession` returned. For `Connection`, which
 opens its session directly so that `close` can reach it during the handshake. -/
-def Internal.Session.toStream (session : Internal.Session α) : Stream α := ⟨session⟩
+private def Internal.Session.toStream (session : Internal.Session α) : Stream α := ⟨session⟩
 
 end TLS

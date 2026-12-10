@@ -1,4 +1,13 @@
+module
+
 import TLS.Http
+-- `#guard` evaluates the error codec at compile time.
+meta import TLS.Error
+-- The tests use internal seams, which are private to the library.
+import all TLS.Connection
+import all TLS.Internal.Async
+import all TLS.Internal.Driver
+import all TLS.Internal.Engine
 
 open Std.Async
 
@@ -521,7 +530,7 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     finally
       tls.close
 
-def main (args : List String) : IO Unit := do
+public def main (args : List String) : IO Unit := do
   let [mode, port, caFile] := args | throw (IO.userError "expected MODE PORT CA_FILE")
   let some port := port.toNat? | throw (IO.userError "invalid port")
   (runCase mode port.toUInt16 caFile).block

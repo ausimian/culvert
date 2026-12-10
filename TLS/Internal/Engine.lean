@@ -1,6 +1,10 @@
+module
+
+-- Everything here is private to the library, whose modules use `import all` to reach it.
+
 import TLS.Config
 import TLS.Error
-import TLS.Internal.OpenSSL
+import all TLS.Internal.OpenSSL
 
 namespace TLS.Internal.Engine
 
