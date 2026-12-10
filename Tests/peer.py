@@ -224,7 +224,7 @@ def run_case(executable, directory, mode):
 
 
 CASES = [
-    "echo", "ip", "dns", "tls12", "fragment", "duplex", "selector",
+    "echo", "ip", "dns", "connect-validation", "tls12", "fragment", "duplex", "selector",
     "selector-busy", "starttls", "managed", "denied", "upgrade-fail", "prefix",
     "wrong-host", "untrusted", "expired", "handshake-eof", "truncated", "timeout",
     "cancel", "close-upgrade", "upgrade-close-first", "upgrade-expire-first", "upgrade-reset",

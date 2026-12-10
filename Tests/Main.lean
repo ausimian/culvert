@@ -6,6 +6,7 @@ meta import Culvert.Config
 meta import Culvert.Error
 -- The tests use internal seams, which are private to the library.
 import all Culvert.Connection
+import all Culvert.Socket
 import all Culvert.Internal.Async
 import all Culvert.Internal.Driver
 import all Culvert.Internal.Engine
@@ -462,14 +463,165 @@ private def samples : List Culvert.Error :=
 #check_failure fun (config : Culvert.ClientConfig) =>
   Culvert.Socket.connectHost "localhost" 443 config
 
-/-- Identities that every supported OpenSSL rejects are invalid arguments. A name longer
-than 255 bytes is too long for SNI. -/
+/-- Identities that every supported OpenSSL rejects are invalid arguments. A DNS hostname
+longer than 253 bytes exceeds RFC 1035's wire limit, and IP literals are not valid DNS names. -/
 private def invalidIdentities (config : Culvert.ClientConfig) : Async Unit := do
-  let peers : List Culvert.PeerIdentity :=
-    [.ip "256.1.1.1", .ip "1.2.3", .ip "[::1]", .ip "localhost",
-     .dns (String.ofList (List.replicate 256 'a'))]
-  for peer in peers do
+  let label61 := String.ofList (List.replicate 61 'a')
+  let label62 := String.ofList (List.replicate 62 'a')
+  let label63 := String.ofList (List.replicate 63 'a')
+  let label64 := String.ofList (List.replicate 64 'a')
+  let dns253 := s!"{label63}.{label63}.{label63}.{label61}"
+  let dns254 := s!"{label63}.{label63}.{label63}.{label62}"
+  let dns256 := String.ofList (List.replicate 256 'a')
+  let validPeers : List Culvert.PeerIdentity :=
+    [.dns "localhost", .dns "example.org", .dns "a-1.b-2.example.org",
+     .dns "123.example.org", .dns "0xdead.example.org", .dns "0x100.0xbeef",
+     .dns "08.0x7f", .dns "0x", .dns "1.0x", .dns "0400.0.0.1", .dns label63, .dns dns253,
+     .ip "0.0.0.0", .ip "127.0.0.1", .ip "255.255.255.255",
+     .ip "::", .ip "::1", .ip "1::", .ip "2001:db8::1",
+     .ip "::ffff:127.0.0.1", .ip "1:2:3:4:5:6:127.0.0.1",
+     .ip "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",
+     .ip "1:2:3:4:5::127.0.0.1", .ip "0:0:0:0:0:0:0:0",
+     .ip "1:2:3:4:5:6:7::", .ip "::2:3:4:5:6:7:8"]
+  for peer in validPeers do
+    Culvert.Internal.Engine.validatePeer peer
+  let macosNumericPeers : List Culvert.PeerIdentity :=
+    if System.Platform.isOSX then
+      [.dns "08.0.0.1", .dns "0x.1", .dns "0x.0x.0x.1",
+       .dns "0x100000000", .dns "0x10000000000000001.1"]
+    else []
+  let invalidPeers : List Culvert.PeerIdentity :=
+    [.ip "", .ip "256.1.1.1", .ip "01.2.3.4", .ip "1.2.3", .ip "1.2.3.4.5",
+     .ip "[::1]", .ip "fe80::1%en0", .ip "localhost", .ip ":::1", .ip "1:::2",
+     .ip "1::2::3", .ip "1:2:3:4::5:6:7:8", .ip "1:2:3:4:5:6::127.0.0.1",
+     .ip "127.0.0.1::", .ip "1:2:3:4:5:6:7", .ip "1:2:3:4:5:6:7:8:9",
+     .ip "12345::1", .ip "00001::1", .ip (String.ofList (List.replicate 46 '.')),
+     .dns "", .dns "127.0.0.1", .dns "01.2.3.4", .dns "0377.0.0.1",
+     .dns "127.1", .dns "0x7f000001", .dns "0x7f.0.0.1", .dns "0X7F.1", .dns "::1",
+     .dns "a..b", .dns ".a", .dns "a.", .dns "-a", .dns "a-",
+     .dns label64, .dns dns254, .dns dns256, .dns "host_name", .dns "café.test", .dns "a\x00b"] ++
+    macosNumericPeers
+  for peer in invalidPeers do
     expectError (Culvert.Internal.Engine.create { config with peer }) (· matches .invalidArgument _)
+
+/-- Pre-I/O config validation in `Socket.connect` and `Socket.connectHost`, plus
+`connectHost`'s address-loop error handling. None of the rejected calls may open a TCP
+connection to the live single-accept listener at `addr`; the final fallback attempt does. -/
+private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
+    (config : Culvert.ClientConfig) : Async Unit := do
+  let settings := config.toClientSettings
+  let cancelled ← Std.CancellationContext.new
+  cancelled.cancel .cancel
+  let badConfigs : List Culvert.ClientConfig :=
+    [{ config with connectTimeoutMs := 0 },
+     { config with handshakeTimeoutMs := 0 },
+     { config with shutdownTimeoutMs := 0 },
+     { config with peer := .dns "" },
+     { config with peer := .dns "127.0.0.1" },
+     { config with peer := .dns "0x7f000001" },
+     { config with peer := .dns "bad..host" },
+     { config with peer := .ip "invalid" },
+     { config with peer := .ip "01.2.3.4" },
+     { config with trust := .pemFile "" },
+     { config with trust := .pemFile "ca\x00.pem" }]
+  for bad in badConfigs do
+    expectError (Culvert.Socket.connect addr bad) (· matches .invalidArgument _)
+    expectError (Culvert.Socket.connect addr bad (some cancelled)) (· matches .invalidArgument _)
+
+  let label62 := String.ofList (List.replicate 62 'a')
+  let label63 := String.ofList (List.replicate 63 'a')
+  let dns254 := s!"{label63}.{label63}.{label63}.{label62}"
+  let badHosts : List String :=
+    ["", "127.0.0.1", "0x7f000001", "0x7f.0.0.1", "::1", "bad..host", "-bad", "bad-",
+     "example.org.", String.ofList (List.replicate 64 'a'), dns254,
+     String.ofList (List.replicate 256 'a')] ++
+    if System.Platform.isOSX then ["0x.1", "0x10000000000000001.1"] else []
+  for host in badHosts do
+    expectError (Culvert.Socket.connectHost host port settings) (· matches .invalidArgument _)
+    expectError (Culvert.Socket.connectHost host port settings (some cancelled))
+      (· matches .invalidArgument _)
+
+  let badSettings : List Culvert.ClientSettings :=
+    [{ settings with connectTimeoutMs := 0 },
+     { settings with handshakeTimeoutMs := 0 },
+     { settings with shutdownTimeoutMs := 0 },
+     { settings with trust := .pemFile "" },
+     { settings with trust := .pemFile "ca\x00.pem" }]
+  for host in ["localhost", "nonexistent.invalid"] do
+    for bad in badSettings do
+      expectError (Culvert.Socket.connectHost host port bad) (· matches .invalidArgument _)
+      expectError (Culvert.Socket.connectHost host port bad (some cancelled))
+        (· matches .invalidArgument _)
+
+  let ip1 := Std.Net.IPAddr.v4 (Std.Net.IPv4Addr.ofParts 127 0 0 2)
+  let ip2 := Std.Net.IPAddr.v4 (Std.Net.IPv4Addr.ofParts 127 0 0 1)
+
+  -- Empty address list reports noAddresses.
+  expectError (Culvert.Internal.connectAddresses #[] port config 1000 none
+    (dial := fun _ _ _ => throw (IO.userError "should not dial"))
+    (now := pure 0)) (· == .noAddresses)
+
+  -- Timeout on the first address aborts immediately even when the clock is still before deadline.
+  let attempts ← IO.mkRef 0
+  expectError (Culvert.Internal.connectAddresses #[ip1, ip2] port config 1000 none
+    (dial := fun _ _ _ => do
+      let n ← attempts.modifyGet fun k => (k + 1, k + 1)
+      if n == 1 then throw (Culvert.Error.timeout .connect).toIOError
+      else throw (IO.userError "ECONNREFUSED"))
+    (now := pure 999)) (· == .timeout .connect)
+  check ((← attempts.get) == 1) "timeout on first address should not dial second address"
+
+  -- Cancellation on the first address is preserved even when the deadline expires simultaneously.
+  let attempts ← IO.mkRef 0
+  let clock ← IO.mkRef 0
+  let ctx ← Std.CancellationContext.new
+  expectError (Culvert.Internal.connectAddresses #[ip1, ip2] port config 100 (some ctx)
+    (dial := fun _ _ _ => do
+      let n ← attempts.modifyGet fun k => (k + 1, k + 1)
+      clock.set 100
+      ctx.cancel .cancel
+      if n == 1 then throw (Culvert.Error.cancelled .connect).toIOError
+      else throw (IO.userError "ECONNREFUSED"))
+    (now := clock.get)) (· == .cancelled .connect)
+  check ((← attempts.get) == 1) "cancellation on first address should not dial second address"
+
+  -- Transport failure followed by simultaneous expiry and cancellation reports cancellation.
+  let attempts ← IO.mkRef 0
+  let clock ← IO.mkRef 0
+  let ctx ← Std.CancellationContext.new
+  expectError (Culvert.Internal.connectAddresses #[ip1, ip2] port config 100 (some ctx)
+    (dial := fun _ _ _ => do
+      attempts.modify (· + 1)
+      clock.set 100
+      ctx.cancel .cancel
+      throw (IO.userError "ECONNREFUSED"))
+    (now := clock.get)) (· == .cancelled .connect)
+  check ((← attempts.get) == 1) "cancellation after transport error should stop before second address"
+
+  -- Transport failure followed by deadline expiry reports timeout before dialing next address.
+  let attempts ← IO.mkRef 0
+  let clock ← IO.mkRef 0
+  expectError (Culvert.Internal.connectAddresses #[ip1, ip2] port config 100 none
+    (dial := fun _ _ _ => do
+      attempts.modify (· + 1)
+      clock.set 100
+      throw (IO.userError "ECONNREFUSED"))
+    (now := clock.get)) (· == .timeout .connect)
+  check ((← attempts.get) == 1) "expiry after transport error should stop before second address"
+
+  -- Transport failure on the first address falls through to the second address and succeeds.
+  let attempts ← IO.mkRef 0
+  let tls ← Culvert.Internal.connectAddresses #[ip1, ip2] port config
+    ((← IO.monoMsNow) + config.connectTimeoutMs.toNat) none
+    (dial := fun target timeout cancel => do
+      let n ← attempts.modifyGet fun k => (k + 1, k + 1)
+      if n == 1 then throw (IO.userError "ECONNREFUSED")
+      else Culvert.Socket.connectTCP target timeout cancel)
+  try
+    check ((← attempts.get) == 2) "expected fallback to second address"
+    echo tls
+  finally
+    tls.close
 
 /-- Engine calls on a disposed handle raise `Culvert.Error.closed` instead of using the freed
 session. -/
@@ -507,6 +659,8 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
   | "wrong-host" =>
     expectError (Culvert.Socket.connect addr { config with peer := .dns "other.test" })
       (verification hostnameMismatch)
+  | "connect-validation" =>
+    connectHostValidation addr port config
   | _ =>
     if mode == "ip" then
       invalidIdentities config

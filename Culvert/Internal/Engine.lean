@@ -53,21 +53,119 @@ private def native {α : Type} (operation : Operation) (action : IO α) : IO α 
         | _ => .internal detail
     | error => throw error
 
-/-- Create a session for the peer identity and trust store in `config`. A DNS identity
-must be nonempty ASCII letters, digits, hyphens, and dots, and a PEM file path must be
-nonempty. -/
+private def isAsciiDigit (c : Char) : Bool :=
+  '0' ≤ c && c ≤ '9'
+
+private def isAsciiHex (c : Char) : Bool :=
+  isAsciiDigit c || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+
+private def isAsciiLabelChar (c : Char) : Bool :=
+  isAsciiDigit c || ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || c == '-'
+
+/-- Whether `s` is a dotted-quad IPv4 address with no leading zeros. -/
+private def isValidIPv4 (s : String) : Bool :=
+  s.utf8ByteSize ≤ 15 &&
+  match s.splitOn "." with
+  | [a, b, c, d] =>
+    [a, b, c, d].all fun octet =>
+      !octet.isEmpty && octet.utf8ByteSize ≤ 3 && octet.all isAsciiDigit &&
+      (octet.utf8ByteSize == 1 || !octet.startsWith "0") &&
+      match octet.toNat? with
+      | some n => n ≤ 255
+      | none => false
+  | _ => false
+
+/-- Count the 16-bit groups in a `:`-separated IPv6 segment without `::`. When `allowIPv4Tail`
+is set, a final dotted-quad IPv4 address counts as two groups. -/
+private def countIPv6Groups (s : String) (allowIPv4Tail : Bool) : Option Nat :=
+  if s.isEmpty then
+    some 0
+  else
+    let parts := s.splitOn ":"
+    let isHexGroup (g : String) : Bool :=
+      !g.isEmpty && g.utf8ByteSize ≤ 4 && g.all isAsciiHex
+    match parts.reverse with
+    | [] => none
+    | last :: rest =>
+      if allowIPv4Tail && last.contains '.' then
+        if isValidIPv4 last && rest.all isHexGroup then
+          some (rest.length + 2)
+        else
+          none
+      else if parts.all isHexGroup then
+        some parts.length
+      else
+        none
+
+/-- Whether `s` is a numeric IPv6 address without brackets or a zone identifier. -/
+private def isValidIPv6 (s : String) : Bool :=
+  s.utf8ByteSize ≤ 45 &&
+  match s.splitOn "::" with
+  | [single] => countIPv6Groups single true == some 8
+  | [left, right] =>
+    match countIPv6Groups left false, countIPv6Groups right true with
+    | some l, some r => l + r < 8
+    | _, _ => false
+  | _ => false
+
+/-- Whether `s` is a numeric IPv4 or IPv6 address without brackets or a zone identifier. -/
+def isValidIP (s : String) : Bool :=
+  isValidIPv4 s || isValidIPv6 s
+
+/-- Whether `s` is an ASCII DNS hostname suitable for SNI (RFC 1035/1123/6066): 1 to 253
+bytes, nonempty labels of 1 to 63 ASCII letters, digits, or interior hyphens, and not a
+canonical IPv4 or IPv6 literal. -/
+def isValidDNSName (s : String) : Bool :=
+  !s.isEmpty && s.utf8ByteSize ≤ 253 &&
+  !isValidIP s &&
+  (s.splitOn ".").all fun label =>
+    !label.isEmpty && label.utf8ByteSize ≤ 63 &&
+    label.all isAsciiLabelChar &&
+    !label.startsWith "-" && !label.endsWith "-"
+
+/-- Validate `peer` syntax before any network I/O or native session setup. Rejects any
+DNS name that the platform resolver treats as a numeric IP literal. -/
+def validatePeer (peer : PeerIdentity) : IO Unit := do
+  match peer with
+  | .dns name =>
+    if name.isEmpty then
+      throw (Error.invalidArgument "DNS name is empty").toIOError
+    else if name.utf8ByteSize > 253 then
+      throw (Error.invalidArgument "DNS name is longer than 253 bytes").toIOError
+    else if isValidIP name then
+      throw (Error.invalidArgument "DNS name must not be an IP address").toIOError
+    else if !isValidDNSName name then
+      throw (Error.invalidArgument "invalid DNS name").toIOError
+    else if ← OpenSSL.isNumericHost name then
+      throw (Error.invalidArgument "DNS name must not be an IP address").toIOError
+    else pure ()
+  | .ip address =>
+    if !isValidIP address then
+      throw (Error.invalidArgument "invalid IP address").toIOError
+    else pure ()
+
+/-- Validate `trust` syntax without touching the filesystem, returning the PEM file path
+(or `""` for the system trust store). -/
+def validateTrust (trust : TrustStore) : IO String :=
+  match trust with
+  | .system => pure ""
+  | .pemFile file =>
+    let path := file.toString
+    if path.isEmpty then
+      throw (Error.invalidArgument "CA file path is empty").toIOError
+    else if path.any (· == '\x00') then
+      throw (Error.invalidArgument "CA file path contains a NUL byte").toIOError
+    else
+      pure path
+
+/-- Create a session for the peer identity and trust store in `config`. Validates peer
+identity syntax and PEM path syntax before invoking the native shim. -/
 def create (config : ClientConfig) : IO Handle := do
+  validatePeer config.peer
+  let ca ← validateTrust config.trust
   let (name, ip) := match config.peer with
     | .dns name => (name, false)
     | .ip address => (address, true)
-  if !ip && (name.isEmpty || !name.all (fun c =>
-      c.toNat < 128 && (c.isAlphanum || c == '-' || c == '.'))) then
-    throw (Error.invalidArgument "requires an ASCII DNS name").toIOError
-  let ca ← match config.trust with
-    | .system => pure ""
-    | .pemFile file =>
-      if file.toString.isEmpty then throw (Error.invalidArgument "CA file path is empty").toIOError
-      else pure file.toString
   native .handshake (OpenSSL.create name ip ca)
 
 /-- Advance the client handshake. -/

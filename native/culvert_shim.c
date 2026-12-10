@@ -7,7 +7,9 @@
 
 #include "culvert_shim.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -307,6 +310,23 @@ static lean_obj_res disposed(void)
 {
     ERR_clear_error();
     return error(TLS_FAIL_CLOSED, "session is disposed", NULL);
+}
+
+lean_obj_res culvert_is_numeric_host(b_lean_obj_arg host)
+{
+    const char *name = lean_string_cstr(host);
+    if (!*name || strlen(name) != lean_string_size(host) - 1)
+        return lean_io_result_mk_ok(lean_box(0));
+    struct in_addr addr;
+    if (inet_aton(name, &addr) != 0)
+        return lean_io_result_mk_ok(lean_box(1));
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_flags = AI_NUMERICHOST };
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(name, NULL, &hints, &res) == 0) {
+        freeaddrinfo(res);
+        return lean_io_result_mk_ok(lean_box(1));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
 }
 
 lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_obj_arg ca_file)
