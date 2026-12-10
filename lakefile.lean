@@ -154,6 +154,12 @@ target culvertNative pkg : Dynlib := do
   let library := pkg.sharedLibDir / nameToSharedLib name
   if System.Platform.isLinux then
     buildSharedLib name library #[obj] #[] #[] flags (linker := "cc")
+  else if System.Platform.isOSX then
+    -- No Lean libraries: the executable or `lean` process that loads the shim
+    -- provides the runtime, and the shim's references to it bind there. A
+    -- recorded Lean library would only load under `lake exe` or `lake env`.
+    buildSharedLib name library #[obj] #[] #[]
+      (flags.push "-Wl,-undefined,dynamic_lookup") (linker := "cc")
   else
     buildLeanSharedLib name library #[obj] #[] #[] flags
 
