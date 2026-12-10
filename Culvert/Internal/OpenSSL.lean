@@ -19,6 +19,11 @@ structure Result where
   /-- The plaintext produced by a successful read. Empty otherwise. -/
   bytes : ByteArray
 
+/-- Whether the platform resolver treats `host` as a numeric IP literal (via `inet_aton`
+or `getaddrinfo` with `AI_NUMERICHOST`), without performing any network lookup. -/
+@[extern "culvert_is_numeric_host"]
+opaque isNumericHost (host : @& String) : IO Bool
+
 /-- Create a client session that verifies `identity` as an IP address when `isIp`
 is set, and otherwise as a DNS name that is also sent via SNI. An empty `caFile`
 selects the system trust store. -/
