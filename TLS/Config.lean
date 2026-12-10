@@ -1,3 +1,7 @@
+module
+
+public section
+
 namespace TLS
 
 /-- The certificate identity to authenticate, independently of the transport address. -/

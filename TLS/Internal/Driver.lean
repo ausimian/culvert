@@ -1,5 +1,9 @@
-import TLS.Internal.Async
-import TLS.Internal.Engine
+module
+
+-- Everything here is private to the library, whose modules use `import all` to reach it.
+
+import all TLS.Internal.Async
+import all TLS.Internal.Engine
 import TLS.Transport
 import Std.Sync.CancellationContext
 import Std.Sync.Mutex

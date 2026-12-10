@@ -1,6 +1,10 @@
+module
+
+-- Everything here is private to the library, whose modules use `import all` to reach it.
+
 import TLS.Config
 import TLS.Error
-import TLS.Internal.OpenSSL
+import all TLS.Internal.OpenSSL
 
 namespace TLS.Internal.Engine
 
@@ -33,7 +37,8 @@ private def decode (r : OpenSSL.Result) : IO Step :=
 /-- Convert a shim failure into a `TLS.Error`. The shim raises `IO.Error.otherError` with
 its `tls_failure` kind in the low byte of the code and, for a verification failure, the
 `X509_V_*` result above it. An unexpected EOF during the handshake is a handshake failure,
-not a truncation. Other errors pass through. -/
+not a truncation, and a call on a disposed handle reports the session as closed. Other
+errors pass through. -/
 private def native (operation : Operation) (action : IO α) : IO α :=
   try action catch
     | .otherError code detail =>
@@ -44,6 +49,7 @@ private def native (operation : Operation) (action : IO α) : IO α :=
         | 3 => if operation == .handshake then .protocol operation detail else .truncated detail
         | 4 => .invalidArgument detail
         | 5 => .trustStore detail
+        | 7 => .closed
         | _ => .internal detail
     | error => throw error
 
@@ -87,8 +93,8 @@ def drain (h : Handle) : IO ByteArray := native .write (OpenSSL.drain h)
 /-- Mark the end of incoming ciphertext after the transport reaches EOF. -/
 def endInput (h : Handle) : IO Unit := native .read (OpenSSL.endInput h)
 
-/-- Free the native session. It must not overlap another call on the handle, and no other
-operation may use the handle afterwards. -/
+/-- Free the native session. It must not overlap another call on the handle. Later
+operations on the handle raise `TLS.Error.closed`, and a later `dispose` does nothing. -/
 def dispose := OpenSSL.dispose
 
 end TLS.Internal.Engine

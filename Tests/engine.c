@@ -230,6 +230,23 @@ static enum tls_failure failure_kind(lean_object *result)
     return (enum tls_failure)(lean_ctor_get_uint32(error, sizeof(void *)) & 0xFF);
 }
 
+/* Every entry point that takes a handle refuses one that has been disposed, rather than
+   use the freed session. */
+static void use_after_dispose(lean_object *client)
+{
+    lean_object *bytes = array((const unsigned char *)"x", 1);
+    lean_object *results[] = {
+        tls_stream_handshake(client), tls_stream_read(client), tls_stream_write(client, bytes, 0),
+        tls_stream_shutdown(client), tls_stream_feed(client, bytes, 0), tls_stream_drain(client),
+        tls_stream_end_input(client),
+    };
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i) {
+        assert(failure_kind(results[i]) == TLS_FAIL_CLOSED);
+        lean_dec(results[i]);
+    }
+    lean_dec(bytes);
+}
+
 /* Fail each OpenSSL allocation in turn while creating a session. None of them is the
    caller's fault, so each must be reported as internal. */
 static void allocation_failures(lean_object *identity, uint8_t is_ip, lean_object *ca)
@@ -379,6 +396,11 @@ int main(int argc, char **argv)
     allocation_failures(ip, 1, ca);
     lean_dec(ip);
     assert(pem_loads == 2);
+
+    lean_object *client = take(tls_stream_create(host, 0, ca));
+    lean_dec(take(tls_stream_dispose(client)));
+    use_after_dispose(client);
+    lean_dec(client);
 
     assert(remove(argv[1]) == 0);
     lean_object *missing = tls_stream_create(host, 0, ca);

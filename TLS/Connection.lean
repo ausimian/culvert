@@ -1,5 +1,12 @@
-import TLS.Internal.Async
-import TLS.Socket
+module
+
+public import TLS.Socket
+-- Private imports keep `TLS.Internal` and the stream's constructor out of the public API.
+import all TLS.Stream
+import all TLS.Internal.Async
+import all TLS.Internal.Driver
+
+public section
 
 namespace TLS
 
@@ -127,7 +134,7 @@ def close (s : Connection) : IO Unit := do
 end Connection
 
 /-- `Connection.upgrade` with a test seam for its handshake. Only tests should call this. -/
-def Internal.upgradeConnection (s : Connection) (config : ClientConfig)
+private def Internal.upgradeConnection (s : Connection) (config : ClientConfig)
     (probe : Internal.HandshakeProbe) : Async Socket :=
   s.upgradeWith config ByteArray.empty none probe
 

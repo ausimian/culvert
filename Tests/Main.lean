@@ -1,4 +1,13 @@
+module
+
 import TLS.Http
+-- `#guard` evaluates the error codec at compile time.
+meta import TLS.Error
+-- The tests use internal seams, which are private to the library.
+import all TLS.Connection
+import all TLS.Internal.Async
+import all TLS.Internal.Driver
+import all TLS.Internal.Engine
 
 open Std.Async
 
@@ -453,6 +462,16 @@ private def invalidIdentities (config : TLS.ClientConfig) : Async Unit := do
   for peer in peers do
     expectError (TLS.Internal.Engine.create { config with peer }) (· matches .invalidArgument _)
 
+/-- Engine calls on a disposed handle raise `TLS.Error.closed` instead of using the freed
+session. -/
+private def disposedEngine (config : TLS.ClientConfig) : Async Unit := do
+  let engine ← TLS.Internal.Engine.create config
+  TLS.Internal.Engine.dispose engine
+  expectError (TLS.Internal.Engine.handshake engine) (· == .closed)
+  expectError (TLS.Internal.Engine.write engine "x".toUTF8 0) (· == .closed)
+  expectError (TLS.Internal.Engine.feed engine "x".toUTF8 0) (· == .closed)
+  expectError (TLS.Internal.Engine.drain engine) (· == .closed)
+
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
   let config : TLS.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
@@ -480,7 +499,9 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     expectError (TLS.Socket.connect addr { config with peer := .dns "other.test" })
       (verification hostnameMismatch)
   | _ =>
-    if mode == "ip" then invalidIdentities config
+    if mode == "ip" then
+      invalidIdentities config
+      disposedEngine config
     -- connectHost takes no peer identity; the server must authenticate as the host.
     let tls ← if mode == "dns" then
         TLS.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
@@ -509,7 +530,7 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     finally
       tls.close
 
-def main (args : List String) : IO Unit := do
+public def main (args : List String) : IO Unit := do
   let [mode, port, caFile] := args | throw (IO.userError "expected MODE PORT CA_FILE")
   let some port := port.toNat? | throw (IO.userError "invalid port")
   (runCase mode port.toUInt16 caFile).block

@@ -44,6 +44,8 @@ The transport address and certificate identity are independent. Use `.dns` for D
 
 The client reuses OpenSSL contexts for regular CA bundles. System trust uses the cache when OpenSSL loads a CA bundle file. New connections pick up bundle replacements and changes to file metadata. Replace bundles atomically to ensure that updates are detected on filesystems with coarse timestamp resolution. For a system CA directory, rebuild its hashed entries when updating certificates so that directory metadata changes and new connections reload the store.
 
+The library uses the Lean module system, and a dependent can be a plain file or a `module`. Its public API is everything that `TLS` and `TLS.Http` export. The declarations in `TLS.Internal` are private to the library, so a dependent cannot name them, even by importing an internal module directly.
+
 Import `TLS.Http` for a `Std.Http.Transport (TLS.Stream α)` instance. The instance supplies encrypted stream I/O to the standard HTTP machinery. Use `TLS.Transport` to provide a custom reliable byte transport with explicit close.
 
 ## STARTTLS
@@ -92,7 +94,7 @@ The loopback suite generates disposable certificates. It tests TLS 1.2 and 1.3, 
 ## Lint
 
 ```sh
-lake lint TLS TLS.Http
+lake lint TLS TLS.Http TLS.Internal.OpenSSL TLS.Internal.Engine TLS.Internal.Async TLS.Internal.Driver
 ```
 
-The library builds with `linter.missingDocs` enabled, so non-private definitions, types, classes, constructors, and fields need docstrings. The linter does not check instances or theorems. `lake lint` runs Lake’s builtin linters over the named modules and their imports and fails on any warning they report. Without arguments it covers only `TLS`, which does not import `TLS.Http`. CI runs it after the tests.
+The library builds with `linter.missingDocs` enabled, so public definitions, types, classes, constructors, and fields need docstrings. The declarations in `TLS.Internal` are private, so the linter does not require them to have docstrings. It does not check instances or theorems either. `lake lint` runs Lake’s builtin linters over the named modules and their public imports and fails on any warning they report. It does not follow private imports, so the internal modules must be named. Without arguments it covers only `TLS`, which does not import `TLS.Http`. CI runs it after the tests.

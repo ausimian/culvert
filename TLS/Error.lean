@@ -1,3 +1,7 @@
+module
+
+public section
+
 namespace TLS
 
 /-- The operation that a `TLS.Error` refers to. -/
