@@ -271,7 +271,7 @@ Use an opaque Lean external object for an OpenSSL session (SSL_CTX lifetime, SSL
 | readStep | Attempt SSL_read_ex into bounded plaintext |
 | writeStep | Attempt SSL_write_ex, tracking accepted plaintext |
 | shutdownStep | Advance SSL_shutdown |
-| dispose | Free native resources exactly once |
+| dispose | Free native resources exactly once; later calls on the handle fail as closed |
 
 Return normalized status variants such as progress, wantRead, wantWrite, cleanEof, and failure, with counts/data where applicable. A zero return from SSL_shutdown needs its own interpretation according to the chosen OpenSSL version; don't assume it is a fatal error.
 

@@ -52,7 +52,8 @@ opaque drain (session : @& Handle) : IO ByteArray
 opaque endInput (session : @& Handle) : IO Unit
 
 /-- Free the native session immediately. Calls on one handle, including this one, must not
-overlap. A later `dispose` is safe, but no other operation may use the handle afterwards. -/
+overlap. A later `dispose` does nothing, and any other later operation on the handle fails
+with the shim's `TLS_FAIL_CLOSED` kind instead of using the freed session. -/
 @[extern "tls_stream_dispose"]
 opaque dispose (session : @& Handle) : BaseIO Unit
 

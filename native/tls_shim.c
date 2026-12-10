@@ -301,6 +301,14 @@ static lean_obj_res ssl_result(SSL *ssl, int code)
     }
 }
 
+/* Every entry point below that takes a handle checks for this first, since dispose clears
+   the session's pointers. Calls on one handle must still not overlap. */
+static lean_obj_res disposed(void)
+{
+    ERR_clear_error();
+    return error(TLS_FAIL_CLOSED, "session is disposed", NULL);
+}
+
 lean_obj_res tls_stream_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_obj_arg ca_file)
 {
     ERR_clear_error();
@@ -365,6 +373,8 @@ fail: {
 lean_obj_res tls_stream_handshake(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
     ERR_clear_error();
     int rc = SSL_do_handshake(session->ssl);
     /* SSL_get_error must run on this thread before any other OpenSSL call. */
@@ -375,6 +385,8 @@ lean_obj_res tls_stream_handshake(b_lean_obj_arg handle)
 lean_obj_res tls_stream_read(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
     unsigned char bytes[RECORD_SIZE];
     size_t count;
     ERR_clear_error();
@@ -386,6 +398,8 @@ lean_obj_res tls_stream_read(b_lean_obj_arg handle)
 lean_obj_res tls_stream_write(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
 {
     struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
     size_t length = lean_sarray_size(bytes);
     if (offset >= length)
         return error(TLS_FAIL_INTERNAL, "invalid write offset", NULL);
@@ -401,6 +415,8 @@ lean_obj_res tls_stream_write(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_
 lean_obj_res tls_stream_shutdown(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
     ERR_clear_error();
     int rc = SSL_shutdown(session->ssl);
     if (rc == 1)
@@ -419,6 +435,8 @@ lean_obj_res tls_stream_shutdown(b_lean_obj_arg handle)
 lean_obj_res tls_stream_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t offset)
 {
     struct session *session = lean_get_external_data(handle);
+    if (!session->network)
+        return disposed();
     size_t length = lean_sarray_size(bytes);
     if (offset >= length)
         return error(TLS_FAIL_INTERNAL, "invalid feed offset", NULL);
@@ -435,6 +453,8 @@ lean_obj_res tls_stream_feed(b_lean_obj_arg handle, b_lean_obj_arg bytes, size_t
 lean_obj_res tls_stream_drain(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
+    if (!session->network)
+        return disposed();
     size_t pending = BIO_ctrl_pending(session->network);
     if (pending == 0)
         return lean_io_result_mk_ok(byte_array(NULL, 0));
@@ -454,6 +474,8 @@ lean_obj_res tls_stream_drain(b_lean_obj_arg handle)
 lean_obj_res tls_stream_end_input(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);
+    if (!session->network)
+        return disposed();
     ERR_clear_error();
     if (BIO_shutdown_wr(session->network) != 1)
         return error(TLS_FAIL_INTERNAL, "could not mark transport EOF", NULL);
