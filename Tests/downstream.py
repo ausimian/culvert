@@ -8,8 +8,10 @@ touches this checkout's `.lake`.
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -83,6 +85,63 @@ def without(paths, directory):
         entry for entry in paths.split(os.pathsep)
         if entry and not inside(entry, directory)
     )
+
+
+# Lean's shared libraries: `libleanshared` and its numbered parts, and the
+# `_shared` libraries of the toolchain's packages, such as `libLake_shared`.
+LEAN_LIBRARY = re.compile(r"lib(leanshared(_\d+)?|(Init|Std|Lean|Lake)_shared)\.dylib")
+
+
+def lean_library(name):
+    return LEAN_LIBRARY.fullmatch(name) is not None
+
+
+def check_shim_dependencies(package):
+    """Fail if the macOS shim loads any of Lean's shared libraries.
+
+    The executable that loads the shim, or `lean` during elaboration, already
+    provides the Lean runtime. A Lean library recorded here is found only
+    through `@rpath` or the loader path, which `lake exe` sets up and a direct
+    run does not.
+    """
+    shim = package / ".lake" / "build" / "lib" / "libculvert_shim.dylib"
+    if not shim.is_file():
+        raise SystemExit(f"the downstream build did not produce {shim}")
+
+    def otool(option):
+        return subprocess.run(
+            ["otool", option, shim], check=True, capture_output=True, text=True
+        ).stdout.splitlines()[1:]
+
+    # `-L` lists the library's own install name, as printed by `-D`, first.
+    own = {line.strip() for line in otool("-D")}
+    dependencies = [line.strip().split(" (compatibility")[0] for line in otool("-L")]
+    # Other `@rpath` entries, such as a custom OpenSSL's, are left to the direct run.
+    lean = [
+        dependency for dependency in dependencies
+        if dependency not in own and lean_library(Path(dependency).name)
+    ]
+    if lean:
+        raise SystemExit(f"{shim} depends on Lean libraries: {', '.join(lean)}")
+
+
+def run_directly(executable, directory, env):
+    """Run `executable` on macOS without `lake exe` or Lean's libraries.
+
+    Under `lake test`, the inherited search path includes the toolchain's
+    libraries, so a shim that depends on them would still load. Other entries,
+    such as a custom OpenSSL's, are kept.
+    """
+    env = env.copy()
+    for name in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
+        if name in env:
+            env[name] = os.pathsep.join(
+                entry for entry in env[name].split(os.pathsep)
+                if entry and not any(
+                    lean_library(file.name) for file in Path(entry).glob("*.dylib")
+                )
+            )
+    subprocess.run([executable], check=True, cwd=directory, env=env)
 
 
 def main():
@@ -178,7 +237,11 @@ def main : IO Unit := do
         # Build the shim as a consumer would, even when called from a strict build.
         env.pop("CULVERT_WERROR", None)
         subprocess.run(["lake", "build", "smoke", "Hidden"], check=True, cwd=directory, env=env)
-        subprocess.run(["lake", "exe", "smoke"], check=True, cwd=directory, env=env)
+        if sys.platform == "darwin":
+            check_shim_dependencies(package)
+            run_directly(directory / ".lake" / "build" / "bin" / "smoke", directory, env)
+        else:
+            subprocess.run(["lake", "exe", "smoke"], check=True, cwd=directory, env=env)
     if snapshot(lake) != before:
         raise SystemExit(f"the downstream build changed {lake}")
     print("passed downstream elaboration, executable and hidden internals", flush=True)
