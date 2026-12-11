@@ -189,6 +189,10 @@ def serve(listener, ctx, mode, names):
                 # large write before reading while the Lean side drives both.
                 peer.sendall(b"B" * size)
                 assert read_exactly(peer, size) == b"A" * size
+            elif mode == "selector-stale":
+                for chunk in (b"mes", b"sage!"):
+                    assert read_exactly(peer, len(chunk)) == chunk
+                    peer.sendall(chunk)
             else:
                 expected = (b"message!" if mode in {"selector", "selector-busy"}
                             else b"lean tls")
@@ -225,7 +229,7 @@ def run_case(executable, directory, mode):
 
 CASES = [
     "echo", "ip", "dns", "connect-validation", "tls12", "fragment", "duplex", "selector",
-    "selector-busy", "starttls", "managed", "denied", "upgrade-fail", "prefix",
+    "selector-busy", "selector-stale", "starttls", "managed", "denied", "upgrade-fail", "prefix",
     "wrong-host", "untrusted", "expired", "handshake-eof", "truncated", "timeout",
     "cancel", "close-upgrade", "upgrade-close-first", "upgrade-expire-first", "upgrade-reset",
     "abort", "abort-write", "final-data", "shutdown-timeout",

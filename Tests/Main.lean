@@ -300,6 +300,92 @@ private def reach (checkpoint : IO.Promise Unit) (name : String)
       | .error error => s!"failed with '{error}'"
     throw (IO.userError s!"{label} {ended} before {name}")
 
+/-- A selector that becomes ready once `ready` resolves. -/
+private def promiseSelector (ready : IO.Promise Unit) : Selector Unit where
+  tryFn := do
+    if ← ready.isResolved then return some ()
+    return none
+  registerFn waiter :=
+    BaseIO.chainTask ready.result? fun
+      | none => pure ()
+      | some () => waiter.race (pure ()) fun promise => promise.resolve (.ok ())
+  unregisterFn := pure ()
+
+/-- Delegate to `inner`, pausing `unregisterFn` at `unregisterGate` after `inner.registerFn` has
+run. -/
+private def gatedUnregister (inner : Selector α)
+    (registered unregisterEntered unregisterGate : IO.Promise Unit) : Selector α where
+  tryFn := inner.tryFn
+  registerFn waiter := do
+    inner.registerFn waiter
+    registered.resolve ()
+  unregisterFn := do
+    unregisterEntered.resolve ()
+    await unregisterGate
+    inner.unregisterFn
+
+/-- Register a `recvSelector`, let a competing selector win `Selectable.one` so its waiter is
+marked finished, and pause its `unregisterFn` while `action` runs. -/
+private def withStaleWaiter (tls : Culvert.Socket) (action : Async α) : Async α := do
+  let registered ← IO.Promise.new
+  let win ← IO.Promise.new
+  let unregisterEntered ← IO.Promise.new
+  let unregisterGate ← IO.Promise.new
+  let task ← async (t := AsyncTask) <| Selectable.one #[
+    ⟨gatedUnregister (tls.recvSelector 3) registered unregisterEntered unregisterGate,
+      fun _ => pure false⟩,
+    ⟨promiseSelector win, fun _ => pure true⟩]
+  let watch : AsyncTask Unit ← async (t := AsyncTask) do discard <| await task
+  let result ← try
+    reach registered "the selector registered" [("losing selection", watch)]
+    win.resolve ()
+    reach unregisterEntered "unregisterFn started" [("losing selection", watch)]
+    action
+  finally
+    win.resolve ()
+    unregisterGate.resolve ()
+  check (← await task) "expected competing selector to win"
+  return result
+
+/-- A losing selection whose `Waiter` is already finished must not cause `receiveBusy` in
+`Session.poll`, `Session.register`, or `Session.recv` before its `unregisterFn` acquires the
+session lock, and its delayed `unregisterFn` must not clear the replacement reader. -/
+private def selectorStale (tls : Culvert.Socket) : Async Unit := do
+  -- 1. `Session.poll` prunes a stale finished waiter rather than throwing `receiveBusy`.
+  withStaleWaiter tls do
+    let polled ← Selectable.tryOne #[⟨tls.recvSelector 3, pure⟩]
+    check polled.isNone "expected empty poll after stale waiter"
+
+  -- 2. `Session.register` (reached after `tryFn` already passed) prunes a stale finished waiter.
+  let entered₂ ← IO.Promise.new
+  let gate₂ ← IO.Promise.new
+  let registered₂ ← IO.Promise.new
+  let second ← async (t := AsyncTask) <|
+    Selectable.one #[⟨gated (tls.recvSelector 3) entered₂ gate₂ registered₂, pure⟩]
+  let watchSecond : AsyncTask Unit ← async (t := AsyncTask) do discard <| await second
+  try
+    reach entered₂ "the second selector polled" [("second selection", watchSecond)]
+    withStaleWaiter tls do
+      gate₂.resolve ()
+      reach registered₂ "the second selector registered" [("second selection", watchSecond)]
+  finally
+    gate₂.resolve ()
+  -- The losing selection's delayed `unregisterFn` has finished; `second` must still be active.
+  expectError (Selectable.tryOne #[⟨tls.recvSelector 3, pure⟩]) (· == .receiveBusy)
+  tls.send "mes".toUTF8
+  check ((← await second) == some "mes".toUTF8) "second selection received wrong data"
+
+  -- 3. `Session.recv` prunes a stale finished waiter synchronously when installing its reader.
+  let recvTask ← withStaleWaiter tls do
+    let recvTask ← (tls.recv? 5).toBaseIO
+    if ← IO.hasFinished recvTask then discard <| await recvTask
+    return recvTask
+  -- The losing selection's delayed `unregisterFn` has finished; the direct recv must still be live.
+  expectError (Selectable.tryOne #[⟨tls.recvSelector 5, pure⟩]) (· == .receiveBusy)
+  tls.send "sage!".toUTF8
+  check ((← await recvTask) == some "sage!".toUTF8) "direct recv received wrong data"
+  closeHandshake tls
+
 /-- Two concurrent shutdowns must agree however their success and expiry are ordered. Both
 callers join one shutdown, held at the transport's half-close, before either outcome is
 released. If success commits first, a later expiry must not abort: both succeed and the
@@ -677,6 +763,7 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
       | "echo" | "ip" | "dns" | "fragment" | "tls12" => echo tls
       | "selector" => selector tls
       | "selector-busy" => selectorBusy tls
+      | "selector-stale" => selectorStale tls
       | "duplex" => duplex tls
       | "abort" => abortPending tls
       | "final-data" =>

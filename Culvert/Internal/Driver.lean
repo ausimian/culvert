@@ -51,7 +51,14 @@ private def Shared.take (s : Shared) (size : Nat) :
     let n := min size s.plain.size
     (some (some (s.plain.extract 0 n)), { s with plain := s.plain.extract n s.plain.size })
 
+private def Shared.pruneReader (s : Shared) : BaseIO Shared := do
+  if let some (.select _ waiter) := s.reader then
+    if ← waiter.checkFinished then
+      return { s with reader := none }
+  return s
+
 private def Shared.deliver (s : Shared) : BaseIO Shared := do
+  let s ← s.pruneReader
   match s.reader with
   | none => return s
   | some (.direct size reply) =>
@@ -61,8 +68,6 @@ private def Shared.deliver (s : Shared) : BaseIO Shared := do
       reply.resolve (.ok data)
       return { next with reader := none }
   | some (.select size waiter) =>
-    if ← waiter.checkFinished then
-      return { s with reader := none }
     if s.plain.isEmpty && !s.readEof then
       return s
     waiter.race (pure { s with reader := none }) fun reply => do
@@ -488,6 +493,7 @@ def Session.recv (s : Session α) (size : UInt64) : Async (Option ByteArray) := 
   s.shared.atomically (m := IO) do
     let st ← get
     if let some error := st.terminal then throw error
+    let st ← st.pruneReader
     if st.reader.isSome then throw readBusy
     let st ← { st with reader := some (.direct size.toNat reply) }.deliver
     set { st with revision := st.revision + 1 }
@@ -499,9 +505,12 @@ private def Session.poll (s : Session α) (size : UInt64) : Async (Option (Optio
   let value ← s.shared.atomically (m := IO) do
     let st ← get
     if let some error := st.terminal then throw error
+    let hadReader := st.reader.isSome
+    let st ← st.pruneReader
     if st.reader.isSome then throw readBusy
     let (value, next) := st.take size.toNat
-    if value.isSome then set { next with revision := st.revision + 1 }
+    if value.isSome || hadReader then
+      set { next with revision := st.revision + 1 }
     return value
   if value.isSome then s.kick
   return value
@@ -513,6 +522,7 @@ private def Session.register (s : Session α) (size : UInt64)
     let st ← get
     if let some error := st.terminal then throw error
     if ← waiter.checkFinished then return
+    let st ← st.pruneReader
     if st.reader.isSome then throw readBusy
     let st ← { st with reader := some (.select size.toNat waiter) }.deliver
     set { st with revision := st.revision + 1 }
@@ -525,9 +535,10 @@ private def Session.register (s : Session α) (size : UInt64)
 private def Session.unregister (s : Session α) : Async Unit := do
   let clear : BaseIO Unit := s.shared.atomically do
     let st ← get
-    if let some (.select _ waiter) := st.reader then
-      if ← waiter.checkFinished then
-        set { st with reader := none, revision := st.revision + 1 }
+    let hadReader := st.reader.isSome
+    let st ← st.pruneReader
+    if hadReader && st.reader.isNone then
+      set { st with revision := st.revision + 1 }
   return ← clear
 
 /-- A selector for up to `size` plaintext bytes. Its cleanup clears the session's reader
