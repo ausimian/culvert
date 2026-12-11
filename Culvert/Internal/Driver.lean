@@ -38,18 +38,31 @@ private structure Shared where
   writeClosed : Bool := false
   readEof : Bool := false
   plain : ByteArray := ByteArray.empty
+  plainOffset : Nat := 0
   reader : Option Receiver := none
   writes : Array WriteRequest := #[]
   recvResult : Option (Except IO.Error (Option ByteArray)) := none
   sendResult : Option (Except IO.Error Unit) := none
 
+private def Shared.plainEmpty (s : Shared) : Bool :=
+  s.plainOffset >= s.plain.size
+
 private def Shared.take (s : Shared) (size : Nat) :
     Option (Option ByteArray) × Shared :=
-  if s.plain.isEmpty then
+  if s.plainEmpty then
     (if s.readEof then some none else none, s)
+  else if s.plainOffset == 0 && size >= s.plain.size then
+    (some (some s.plain), { s with plain := ByteArray.empty, plainOffset := 0 })
   else
-    let n := min size s.plain.size
-    (some (some (s.plain.extract 0 n)), { s with plain := s.plain.extract n s.plain.size })
+    let n := min size (s.plain.size - s.plainOffset)
+    let endOffset := s.plainOffset + n
+    let chunk := s.plain.extract s.plainOffset endOffset
+    let next :=
+      if endOffset == s.plain.size then
+        { s with plain := ByteArray.empty, plainOffset := 0 }
+      else
+        { s with plainOffset := endOffset }
+    (some (some chunk), next)
 
 private def Shared.pruneReader (s : Shared) : BaseIO Shared := do
   if let some (.select _ waiter) := s.reader then
@@ -68,7 +81,7 @@ private def Shared.deliver (s : Shared) : BaseIO Shared := do
       reply.resolve (.ok data)
       return { next with reader := none }
   | some (.select size waiter) =>
-    if s.plain.isEmpty && !s.readEof then
+    if s.plainEmpty && !s.readEof then
       return s
     waiter.race (pure { s with reader := none }) fun reply => do
       let (data, next) := s.take size
@@ -207,7 +220,7 @@ private def Session.abort (s : Session α) (error : IO.Error) (owner : Bool := f
 private def Session.publishRead (s : Session α) (data : Option ByteArray) : BaseIO Unit :=
   s.change fun st => do
     let st := match data with
-      | some bytes => { st with plain := bytes }
+      | some bytes => { st with plain := bytes, plainOffset := 0 }
       | none => { st with readEof := true }
     st.deliver
 
@@ -339,7 +352,7 @@ private def Session.advance (s : Session α) (st : Shared) (m : Machine)
     return some { m with phase := .halfClosed }
   | .peerNotify =>
     if st.readEof then return some { m with phase := .finishNotify, control := .ready }
-    if st.plain.isEmpty && m.read.canRun m then return some (← s.readStep m)
+    if st.plainEmpty && m.read.canRun m then return some (← s.readStep m)
     return none
   | .halfClosed => return none
   | .open =>
@@ -357,7 +370,7 @@ private def Session.advance (s : Session α) (st : Shared) (m : Machine)
       return some { m with phase := .notify, control := .ready }
     -- WANT_WRITE must retry the same operation. While an encrypted send is pending,
     -- reads can otherwise continue to make progress under TCP backpressure.
-    let canRead := !st.readEof && st.plain.isEmpty &&
+    let canRead := !st.readEof && st.plainEmpty &&
       (st.reader.isSome || m.read.blocksOtherIO) && m.read.canRun m && !m.write.blocksOtherIO
     let canWrite := m.write.canRun m && !m.read.blocksOtherIO &&
       (!m.sending || m.write.blocksOtherIO)

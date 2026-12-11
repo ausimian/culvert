@@ -709,6 +709,77 @@ private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
   finally
     tls.close
 
+/-- `Shared.take` serves full-buffer reads without slicing, advances `plainOffset` on partial
+reads without trimming `plain`, resets both fields when exhausted, and drains buffered data
+before reporting EOF. -/
+private def sharedTake : Async Unit := do
+  let empty : Culvert.Internal.Shared := { handshake := none }
+  let (res, next) := empty.take 4
+  check (res == none && next.plainEmpty) "empty Shared.take should yield none"
+  let (res, next) := ({ empty with readEof := true }).take 4
+  check (res == some none && next.plainEmpty) "empty EOF Shared.take should yield some none"
+
+  let payload := "abcdef".toUTF8
+  -- Full-buffer reads (exact and oversized) from offset 0 return the payload and clear state.
+  for size in [payload.size, payload.size + 10] do
+    let (res, next) := ({ empty with plain := payload }).take size
+    check (res == some (some payload)) "full-buffer take returned wrong bytes"
+    check (next.plain.isEmpty && next.plainOffset == 0) "full-buffer take did not clear buffer"
+
+  -- Partial reads advance plainOffset in place until an oversized final read clears the buffer.
+  let s0 : Culvert.Internal.Shared := { empty with plain := payload }
+  let (r1, s1) := s0.take 2
+  check (r1 == some (some "ab".toUTF8)) "first partial take returned wrong bytes"
+  check (s1.plain.size == payload.size && s1.plainOffset == 2 && !s1.plainEmpty)
+    "first partial take did not advance offset in place"
+  let (r2, s2) := s1.take 3
+  check (r2 == some (some "cde".toUTF8)) "second partial take returned wrong bytes"
+  check (s2.plain.size == payload.size && s2.plainOffset == 5 && !s2.plainEmpty)
+    "second partial take did not advance offset in place"
+  let (r3, s3) := s2.take 10
+  check (r3 == some (some "f".toUTF8)) "final partial take returned wrong bytes"
+  check (s3.plain.isEmpty && s3.plainOffset == 0 && s3.plainEmpty)
+    "final partial take did not release buffer"
+
+  -- An exact final read from a non-zero offset also clears plain and plainOffset.
+  let (rExact, sExact) := s1.take 4
+  check (rExact == some (some "cdef".toUTF8)) "exact tail take returned wrong bytes"
+  check (sExact.plain.isEmpty && sExact.plainOffset == 0) "exact tail take did not release buffer"
+
+  -- EOF arriving while unread bytes remain still delivers the remainder before reporting EOF.
+  let sEof : Culvert.Internal.Shared := { s1 with readEof := true }
+  let (rRem, sRem) := sEof.take 4
+  check (rRem == some (some "cdef".toUTF8)) "EOF with buffered tail dropped remainder"
+  check (sRem.plain.isEmpty && sRem.plainOffset == 0) "EOF drain did not release buffer"
+  let (rDone, _) := sRem.take 1
+  check (rDone == some none) "expected EOF after draining buffered tail"
+
+private def smallReads (tls : Culvert.Socket) : Async Unit := do
+  let total := 16384
+  let expected := ByteArray.mk (Array.ofFn (n := total) fun i => (i.val % 251).toUInt8)
+  let mut received := ByteArray.emptyWithCapacity total
+  for _ in [0:16] do
+    let some chunk ← Selectable.one #[⟨tls.recvSelector 1, pure⟩]
+      | throw (IO.userError "unexpected EOF during selector small read")
+    check (chunk.size == 1) "expected 1-byte selector read"
+    received := received ++ chunk
+  while received.size < total do
+    let some chunk ← tls.recv? 1
+      | throw (IO.userError "unexpected EOF during 1-byte read")
+    check (chunk.size == 1) "expected 1-byte recv"
+    received := received ++ chunk
+  check (received == expected) "incremental 1-byte read contents differed"
+  tls.send "!".toUTF8
+  let second := "second record".toUTF8
+  let mut tail := ByteArray.empty
+  while tail.size < second.size do
+    let some chunk ← tls.recv? 16384
+      | throw (IO.userError "unexpected EOF during second record")
+    check (!chunk.isEmpty) "empty successful read"
+    tail := tail ++ chunk
+  check (tail == second) "second record after incremental reads differed"
+  closeHandshake tls
+
 /-- Engine calls on a disposed handle raise `Culvert.Error.closed` instead of using the freed
 session. -/
 private def disposedEngine (config : Culvert.ClientConfig) : Async Unit := do
@@ -751,6 +822,7 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     if mode == "ip" then
       invalidIdentities config
       disposedEngine config
+      sharedTake
     -- connectHost takes no peer identity; the server must authenticate as the host.
     let tls ← if mode == "dns" then
         Culvert.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
@@ -764,6 +836,7 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
       | "selector" => selector tls
       | "selector-busy" => selectorBusy tls
       | "selector-stale" => selectorStale tls
+      | "small-reads" => smallReads tls
       | "duplex" => duplex tls
       | "abort" => abortPending tls
       | "final-data" =>
