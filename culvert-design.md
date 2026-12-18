@@ -162,8 +162,8 @@ instance : Transport Std.Async.TCP.Socket.Client where
   close := Std.Async.TCP.Socket.Client.close
 
 -- Opaque handles in the eventual implementation:
--- ClientSettings (trust store and timeouts),
--- ClientConfig (ClientSettings plus the peer identity), Stream (α : Type)
+-- ServerAuth (peer identity and trust store), ClientSettings (timeouts),
+-- ClientConfig (ClientSettings plus ServerAuth), Stream (α : Type)
 
 abbrev Socket := Stream Std.Async.TCP.Socket.Client
 
@@ -227,7 +227,7 @@ def startTls (tcp : Std.Async.TCP.Socket.Client)
 
 Before this call, the application sends the plaintext protocol's upgrade request, parses and validates the complete success response, stops plaintext I/O, and passes any bytes beyond the plaintext boundary as initial ciphertext. There is no generic STARTTLS command: SMTP, IMAP, LDAP and PostgreSQL negotiate upgrades differently. After the call, all access is through the TLS handle. Direct TLS is just TCP connect followed by upgrade with an empty prefix. If connection establishment or handshake fails, close any socket already allocated before propagating the original error.
 
-Optional hostname convenience: `Std.Async.DNS.getAddrInfo` resolves a host/service asynchronously to `Array Std.Net.IPAddr`. `Culvert.Socket.connectHost (host : String) (port : UInt16) (settings : Culvert.ClientSettings := {}) : Std.Async.Async Culvert.Socket` uses this result, constructs `Std.Net.SocketAddress` values with the requested port, and tries addresses under a bounded deadline (cleaning up failed connections). Preserve the original hostname as the expected peer identity and DNS SNI name, not the resolved IP address. The settings deliberately carry no peer identity, so a caller cannot supply one that the hostname would silently replace. This needs no new native DNS binding.
+Optional hostname convenience: `Std.Async.DNS.getAddrInfo` resolves a host/service asynchronously to `Array Std.Net.IPAddr`. `Culvert.Socket.connectHost (host : String) (port : UInt16) (trust : Culvert.TrustStore := .system) (settings : Culvert.ClientSettings := {}) : Std.Async.Async Culvert.Socket` uses this result, constructs `Std.Net.SocketAddress` values with the requested port, and tries addresses under a bounded deadline (cleaning up failed connections). Preserve the original hostname as the expected peer identity and DNS SNI name, not the resolved IP address. The settings deliberately carry no server authentication, so a caller cannot supply a peer identity that the hostname would silently replace. This needs no new native DNS binding.
 
 ### Errors
 
@@ -344,7 +344,7 @@ Graceful TLS shutdown is different: send TLS close_notify, flush it, handle peer
 - Separate transport address (possibly an IP) from expected peer identity.
 - Use bounded buffers, deadlines and explicit cancellation; do not log application plaintext, private keys or session secrets.
 - Reject unexpected transport EOF unless a narrowly documented policy justifies a different behavior. Do not turn TLS alerts or failures into a clean EOF.
-- ALPN, client certificates, server certificates, session resumption and platform trust-store integration can be layered onto the configuration as needed. Early data is out of scope.
+- ALPN, session resumption and platform trust-store integration can be layered onto the configuration as needed. Client certificates, certificate pinning and a handshake-only mode that returns the transport for plaintext now exist. Early data is out of scope.
 
 ## 10. Implementation and testing roadmap
 

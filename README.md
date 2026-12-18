@@ -32,7 +32,7 @@ open Std.Async
 
 def exchange (address : Std.Net.SocketAddress) (payload : ByteArray) :
     Async (Option ByteArray) := do
-  let tls ← Culvert.Socket.connect address { peer := .dns "example.org" }
+  let tls ← Culvert.Socket.connect address { server := .verify (.dns "example.org") }
   try
     tls.send payload
     tls.recv? 4096
@@ -40,7 +40,11 @@ def exchange (address : Std.Net.SocketAddress) (payload : ByteArray) :
     tls.close
 ```
 
-The transport address and certificate identity are independent. Use `.dns` for DNS identity and SNI, or `.ip` for an IP subject alternative name. `Culvert.Socket.connectHost host port settings` resolves the address and uses the original hostname for both DNS identity and SNI. It takes a `Culvert.ClientSettings`, which holds the trust store and timeouts but no peer identity, so `Culvert.Socket.connectHost "example.org" 443` needs no further configuration. To reuse a `Culvert.ClientConfig`, pass `config.toClientSettings`. The default trust store is OpenSSL’s CA file and directory, including `SSL_CERT_FILE` and `SSL_CERT_DIR` if set. Use `.pemFile` for an application-specific CA bundle. TLS 1.2 is the minimum version.
+A `Culvert.ClientConfig` says how the server must authenticate in its `server` field. `.verify peer trust` checks the server’s certificate chain against `trust` and the certificate’s identity against `peer`. The transport address and certificate identity are independent. Use `.dns` for DNS identity and SNI, or `.ip` for an IP subject alternative name. `Culvert.Socket.connectHost host port trust settings` resolves the address and uses the original hostname for both DNS identity and SNI. It takes a trust store and a `Culvert.ClientSettings`, which holds the timeouts but no server authentication, so `Culvert.Socket.connectHost "example.org" 443` needs no further configuration. To reuse a `Culvert.ClientConfig`’s settings, pass `config.toClientSettings`. The default trust store, `.system`, is OpenSSL’s CA file and directory, including `SSL_CERT_FILE` and `SSL_CERT_DIR` if set. Use `.pemFile` for an application-specific CA bundle. TLS 1.2 is the minimum version.
+
+For a server whose certificate the application already holds, such as a device’s self-signed certificate from a pairing record, use `.pinned certificate` with the certificate’s PEM or DER bytes. The server must present exactly that certificate. The pin replaces chain verification, so the certificate may be self-signed, but it must be within its validity period. No name is checked or sent via SNI, and a certificate that the pinned one issued is rejected. A mismatch raises `Culvert.Error.verification 50`.
+
+To authenticate the client too, set `credential` in the settings to a `Culvert.ClientCredential`: the client’s certificate in PEM, optionally followed by intermediates, and its unencrypted PEM private key. The client presents it only if the server asks for one, and it works with either kind of server authentication. A credential that cannot be parsed, an encrypted key or a key that does not match the certificate raises `Culvert.Error.invalidArgument` before the handshake begins. `Socket.connect` rejects an empty certificate or key before it connects, but parses the credential only after the TCP connection is open. `repr` shows the certificate’s size and never the key.
 
 The client reuses OpenSSL contexts for regular CA bundles. System trust uses the cache when OpenSSL loads a CA bundle file. New connections pick up bundle replacements and changes to file metadata. Replace bundles atomically to ensure that updates are detected on filesystems with coarse timestamp resolution. For a system CA directory, rebuild its hashed entries when updating certificates so that directory metadata changes and new connections reload the store.
 
@@ -53,6 +57,10 @@ Import `Culvert.Http` for a `Std.Http.Transport (Culvert.Stream α)` instance. T
 Use `Culvert.Connection.connect` for a library-owned connection. Send the protocol’s upgrade request and validate the complete plaintext acknowledgment before calling `connection.upgrade config readAhead`. The managed handle rejects upgrade while plaintext operations are outstanding and rejects new plaintext operations once upgrade begins. Either the connection or the resulting TLS stream can close the underlying TCP socket.
 
 With an existing `Std.Async.TCP.Socket.Client`, call `Culvert.Socket.upgrade tcp config readAhead` after the same protocol steps. Finish all plaintext I/O first and relinquish other aliases. Pass any bytes already read after the plaintext boundary as `readAhead`, up to 64 KiB. Upgrade takes ownership and closes the transport on failure. After successful upgrade, use the TLS stream for all I/O.
+
+## Handshake only
+
+Some protocols require a TLS handshake but then carry plaintext on the same connection. For these, `Culvert.handshakeOnly transport config readAhead` completes the handshake, authenticating the server as `config` requires, and returns the transport along with any bytes that arrived after the handshake. Those bytes come before anything the transport delivers next. The handshake negotiates at most TLS 1.2, because a TLS 1.3 server can send records such as session tickets after its handshake. The session ends without a close_notify. On failure, deadline expiry or cancellation the transport is closed, as with upgrade. On success the transport belongs to the caller again.
 
 ## Stream behavior
 

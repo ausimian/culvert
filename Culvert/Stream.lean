@@ -66,6 +66,23 @@ def close (stream : Stream α) : IO Unit := stream.session.close
 
 end Stream
 
+/-- Complete a TLS handshake over `transport`, authenticating the server as `config` requires,
+then return the transport for plaintext along with any bytes that arrived after the
+handshake, which come before anything the transport delivers next. This is for peers that
+require a TLS handshake but then speak plaintext on the same connection.
+
+The handshake negotiates at most TLS 1.2, since a TLS 1.3 server can send records, such as
+session tickets, after its handshake completes. The session ends without a close_notify.
+Failures, deadlines and cancellation behave as in `Stream.upgrade`, which closes the
+transport; once this returns, the transport is the caller's to close. -/
+-- Lean cannot yet specialize a public function on code from a private import.
+@[nospecialize] def handshakeOnly {α : Type} [Transport α] (transport : α) (config : ClientConfig)
+    (initialCiphertext : ByteArray := ByteArray.empty)
+    (cancel : Option Std.CancellationContext := none) : Async (α × ByteArray) := do
+  let session ← Internal.Session.openSession transport config initialCiphertext cancel
+    (release := true)
+  return (transport, ← session.released)
+
 /-- The stream for a session that `Session.openSession` returned. For `Connection`, which
 opens its session directly so that `close` can reach it during the handshake. -/
 private def Internal.Session.toStream {α : Type} (session : Internal.Session α) : Stream α := ⟨session⟩

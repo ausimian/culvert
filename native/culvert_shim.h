@@ -23,6 +23,13 @@ enum tls_failure {
    culvert_dispose, which implements BaseIO Unit and returns lean_box(0) directly. */
 LEAN_EXPORT lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip,
                                           b_lean_obj_arg ca_file);
+/* A session that accepts only a server certificate whose DER encoding equals `certificate`,
+   a ByteArray holding one certificate in PEM or DER. */
+LEAN_EXPORT lean_obj_res culvert_create_pinned(b_lean_obj_arg certificate);
+/* Present `certificate`, PEM optionally followed by intermediates, and its PEM `key` if
+   the server requests a client certificate. Implements IO Unit. Call before the handshake. */
+LEAN_EXPORT lean_obj_res culvert_use_credential(b_lean_obj_arg handle, b_lean_obj_arg certificate,
+                                                  b_lean_obj_arg key);
 LEAN_EXPORT lean_obj_res culvert_is_numeric_host(b_lean_obj_arg host);
 LEAN_EXPORT lean_obj_res culvert_handshake(b_lean_obj_arg handle);
 LEAN_EXPORT lean_obj_res culvert_read(b_lean_obj_arg handle);
@@ -33,6 +40,10 @@ LEAN_EXPORT lean_obj_res culvert_feed(b_lean_obj_arg handle, b_lean_obj_arg byte
                                         size_t offset);
 LEAN_EXPORT lean_obj_res culvert_drain(b_lean_obj_arg handle);
 LEAN_EXPORT lean_obj_res culvert_end_input(b_lean_obj_arg handle);
+/* Limit the session to TLS 1.2 at most. Implements IO Unit. Call before the handshake. */
+LEAN_EXPORT lean_obj_res culvert_limit_tls12(b_lean_obj_arg handle);
+/* Take the input fed to the session that it has not read, as a ByteArray. */
+LEAN_EXPORT lean_obj_res culvert_take_input(b_lean_obj_arg handle);
 LEAN_EXPORT lean_obj_res culvert_dispose(b_lean_obj_arg handle);
 
 #endif

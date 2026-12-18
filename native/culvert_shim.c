@@ -9,8 +9,10 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <pthread.h>
@@ -30,6 +32,9 @@ enum { RECORD_SIZE = 16384, BIO_CAPACITY = 65536 };
 struct session {
     SSL *ssl;
     BIO *network;
+    /* In pinned mode, the DER encoding the server's certificate must equal. */
+    unsigned char *pinned;
+    size_t pinned_size;
 };
 
 static pthread_once_t class_once = PTHREAD_ONCE_INIT;
@@ -39,8 +44,10 @@ static void dispose(struct session *session)
 {
     SSL_free(session->ssl);
     BIO_free(session->network);
+    OPENSSL_free(session->pinned);
     session->ssl = NULL;
     session->network = NULL;
+    session->pinned = NULL;
 }
 
 static void finalize(void *data)
@@ -71,9 +78,28 @@ static void append(char *message, size_t size, size_t *used, const char *part)
         *used += (size_t)n < size - *used ? (size_t)n : size - 1 - *used;
 }
 
+/* Whether `queued` only reports that a lower layer failed, as "ASN1 lib" or a nested ASN.1
+   error does. Since OpenSSL 3.1 a failed allocation queues no error of its own, so a chain
+   that starts with one of these has nothing beneath it, whereas malformed input starts with
+   a reason that names the problem. */
+static int reports_nothing_beneath(unsigned long queued)
+{
+    if (ERR_SYSTEM_ERROR(queued))
+        return 0;
+    int reason = ERR_GET_REASON(queued);
+    if (!(ERR_GET_RFLAGS(queued) & ERR_RFLAG_COMMON))
+        return 0;
+    /* The common reasons below 256 are the ERR_R_*_LIB codes, one for each library. */
+    int base = reason & ((1 << ERR_RFLAGS_OFFSET) - 1);
+    return base < 256 || reason == ERR_R_NESTED_ASN1_ERROR;
+}
+
 /* Raise a failure of `kind`, and drain the OpenSSL error queue into its details. A failed
    SSL operation is reclassified as a verification failure or a truncation when OpenSSL
-   reports one, and a trust-store failure as internal when OpenSSL could not allocate. */
+   reports one, and a trust-store or argument failure as internal when OpenSSL could not
+   allocate, since parsing a caller's input can fail for either reason. OpenSSL 4 reports
+   the allocation; for an argument OpenSSL 3 leaves only an error chain with nothing beneath
+   it. */
 static lean_obj_res error(enum tls_failure kind, const char *summary, SSL *ssl)
 {
     char message[1024];
@@ -89,12 +115,14 @@ static lean_obj_res error(enum tls_failure kind, const char *summary, SSL *ssl)
             code = (uint32_t)verify << 8;
         append(message, sizeof(message), &used, X509_verify_cert_error_string(verify));
     }
+    if (kind == TLS_FAIL_ARGUMENT && reports_nothing_beneath(ERR_peek_error()))
+        kind = TLS_FAIL_INTERNAL;
     for (unsigned long queued; (queued = ERR_get_error()) != 0;) {
         if (kind == TLS_FAIL_PROTOCOL && ERR_GET_LIB(queued) == ERR_LIB_SSL &&
             ERR_GET_REASON(queued) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
             kind = TLS_FAIL_TRUNCATED;
         /* OpenSSL before 3.6 does not report a failed realloc, so that stays a trust failure. */
-        if (kind == TLS_FAIL_TRUST &&
+        if ((kind == TLS_FAIL_TRUST || kind == TLS_FAIL_ARGUMENT) &&
             (ERR_SYSTEM_ERROR(queued) ? ERR_GET_REASON(queued) == ENOMEM
                                       : ERR_GET_REASON(queued) == ERR_R_MALLOC_FAILURE))
             kind = TLS_FAIL_INTERNAL;
@@ -195,15 +223,26 @@ struct failure {
     const char *summary;
 };
 
-static SSL_CTX *new_client_context(const char *path, struct failure *failure)
+/* A client context with the settings every session shares, and no trust store. */
+static SSL_CTX *base_client_context(struct failure *failure)
 {
     *failure = (struct failure){TLS_FAIL_INTERNAL, "could not configure OpenSSL client context"};
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION))
-        goto fail;
+    if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
     SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    return ctx;
+}
+
+static SSL_CTX *new_client_context(const char *path, struct failure *failure)
+{
+    SSL_CTX *ctx = base_client_context(failure);
+    if (!ctx)
+        return NULL;
     /* OpenSSL accepts missing or malformed defaults, so the system store fails to load only
        when an allocation fails. A tolerated failure above may have left an error queued. */
     *failure = (struct failure){*path ? TLS_FAIL_TRUST : TLS_FAIL_INTERNAL,
@@ -211,7 +250,6 @@ static SSL_CTX *new_client_context(const char *path, struct failure *failure)
     ERR_clear_error();
     if (*path ? SSL_CTX_load_verify_locations(ctx, path, NULL) : SSL_CTX_set_default_verify_paths(ctx))
         return ctx;
-fail:
     SSL_CTX_free(ctx);
     return NULL;
 }
@@ -329,6 +367,48 @@ lean_obj_res culvert_is_numeric_host(b_lean_obj_arg host)
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+/* Free a session that failed to start, raising `failure`. */
+static lean_obj_res session_failure(struct session *session, struct failure failure)
+{
+    lean_object *result = error(failure.kind, failure.summary, session->ssl);
+    finalize(session);
+    return result;
+}
+
+/* Create the session's SSL from `ctx`, releasing the caller's reference to `ctx`. */
+static int new_ssl(struct session *session, SSL_CTX *ctx, struct failure *failure)
+{
+    *failure = (struct failure){TLS_FAIL_INTERNAL, "could not allocate an OpenSSL session"};
+    session->ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);
+    return session->ssl != NULL;
+}
+
+/* Connect the session's SSL to a new BIO pair in client mode, and hand the session to Lean. */
+static lean_obj_res start_session(struct session *session)
+{
+    BIO *internal = NULL;
+    if (!BIO_new_bio_pair(&internal, BIO_CAPACITY, &session->network, BIO_CAPACITY)) {
+        BIO_free(internal);
+        return session_failure(session,
+                               (struct failure){TLS_FAIL_INTERNAL, "could not allocate a BIO pair"});
+    }
+    SSL_set_bio(session->ssl, internal, internal);
+    SSL_set_connect_state(session->ssl);
+    pthread_once(&class_once, register_class);
+    return lean_io_result_mk_ok(lean_alloc_external(session_class, session));
+}
+
+/* Refuse an encrypted PEM block rather than prompt for its password on the terminal. */
+static int no_password(char *buffer, int size, int rwflag, void *data)
+{
+    (void)buffer;
+    (void)size;
+    (void)rwflag;
+    (void)data;
+    return -1;
+}
+
 lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_obj_arg ca_file)
 {
     ERR_clear_error();
@@ -346,16 +426,8 @@ lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_obj_a
         return error(TLS_FAIL_INTERNAL, "could not allocate a session", NULL);
     struct failure failure;
     SSL_CTX *ctx = client_context(path, &failure);
-    BIO *internal = NULL;
-    if (!ctx)
-        goto fail;
-
-    failure = (struct failure){TLS_FAIL_INTERNAL, "could not allocate an OpenSSL session"};
-    session->ssl = SSL_new(ctx);
-    if (!session->ssl)
-        goto fail;
-    SSL_CTX_free(ctx);
-    ctx = NULL;
+    if (!ctx || !new_ssl(session, ctx, &failure))
+        return session_failure(session, failure);
 
     SSL *ssl = session->ssl;
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
@@ -367,27 +439,162 @@ lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip, b_lean_obj_a
         failure = ERR_peek_error()
                       ? (struct failure){TLS_FAIL_INTERNAL, "could not configure certificate identity"}
                       : (struct failure){TLS_FAIL_ARGUMENT, is_ip ? "invalid IP address" : "invalid DNS name"};
-        goto fail;
+        return session_failure(session, failure);
     }
     failure = (struct failure){TLS_FAIL_INTERNAL, "could not configure SNI"};
     if (!is_ip && !SSL_set_tlsext_host_name(ssl, name))
-        goto fail;
+        return session_failure(session, failure);
+    return start_session(session);
+}
 
-    failure = (struct failure){TLS_FAIL_INTERNAL, "could not allocate a BIO pair"};
-    if (!BIO_new_bio_pair(&internal, BIO_CAPACITY, &session->network, BIO_CAPACITY))
-        goto fail;
-    SSL_set_bio(ssl, internal, internal);
-    SSL_set_connect_state(ssl);
-
-    pthread_once(&class_once, register_class);
-    return lean_io_result_mk_ok(lean_alloc_external(session_class, session));
-fail: {
-        lean_object *failure_result = error(failure.kind, failure.summary, session->ssl);
-        SSL_CTX_free(ctx);
-        BIO_free(internal);
-        finalize(session);
-        return failure_result;
+/* Accept the server only if the certificate it presented is the pinned one, byte for byte.
+   Chain-building and trust errors are overridden for that certificate, since the pin is the
+   trust decision, but the certificate must still be within its validity period. An override
+   clears the error, so that a later failure is not misreported as a verification failure. */
+static int pin_verify(int ok, X509_STORE_CTX *store)
+{
+    SSL *ssl = X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx());
+    struct session *session = ssl ? SSL_get_app_data(ssl) : NULL;
+    X509 *presented = X509_STORE_CTX_get0_cert(store);
+    unsigned char *der = NULL;
+    int size = presented ? i2d_X509(presented, &der) : -1;
+    int match = session && session->pinned && size >= 0 && (size_t)size == session->pinned_size &&
+                memcmp(der, session->pinned, session->pinned_size) == 0;
+    OPENSSL_free(der);
+    if (!match) {
+        X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
     }
+    if (ok)
+        return 1;
+    switch (X509_STORE_CTX_get_error(store)) {
+    case X509_V_ERR_CERT_NOT_YET_VALID:
+    case X509_V_ERR_CERT_HAS_EXPIRED:
+        return 0;
+    default:
+        X509_STORE_CTX_set_error(store, X509_V_OK);
+        return 1;
+    }
+}
+
+/* Parse `bytes` as one certificate, PEM if it starts with a PEM header and DER otherwise. */
+static X509 *parse_certificate(b_lean_obj_arg bytes)
+{
+    static const char header[] = "-----BEGIN";
+    const unsigned char *data = lean_sarray_cptr(bytes);
+    size_t size = lean_sarray_size(bytes);
+    if (size > INT_MAX)
+        return NULL;
+    if (size >= sizeof(header) - 1 && memcmp(data, header, sizeof(header) - 1) == 0) {
+        BIO *bio = BIO_new_mem_buf(data, (int)size);
+        X509 *certificate = bio ? PEM_read_bio_X509(bio, NULL, no_password, NULL) : NULL;
+        BIO_free(bio);
+        return certificate;
+    }
+    const unsigned char *cursor = data;
+    X509 *certificate = d2i_X509(NULL, &cursor, (long)size);
+    if (certificate && cursor != data + size) {
+        X509_free(certificate);
+        return NULL;
+    }
+    return certificate;
+}
+
+lean_obj_res culvert_create_pinned(b_lean_obj_arg certificate)
+{
+    ERR_clear_error();
+    struct session *session = calloc(1, sizeof(*session));
+    if (!session)
+        return error(TLS_FAIL_INTERNAL, "could not allocate a session", NULL);
+    struct failure failure = {TLS_FAIL_ARGUMENT, "invalid pinned certificate"};
+    X509 *pinned = parse_certificate(certificate);
+    if (!pinned)
+        return session_failure(session, failure);
+    unsigned char *der = NULL;
+    int size = i2d_X509(pinned, &der);
+    X509_free(pinned);
+    failure = (struct failure){TLS_FAIL_INTERNAL, "could not encode the pinned certificate"};
+    if (size <= 0)
+        return session_failure(session, failure);
+    session->pinned = der;
+    session->pinned_size = (size_t)size;
+
+    /* No trust store, so pinned sessions never share a cached context. */
+    SSL_CTX *ctx = base_client_context(&failure);
+    if (!ctx || !new_ssl(session, ctx, &failure))
+        return session_failure(session, failure);
+    failure = (struct failure){TLS_FAIL_INTERNAL, "could not configure certificate pinning"};
+    if (!SSL_set_app_data(session->ssl, session))
+        return session_failure(session, failure);
+    SSL_set_verify(session->ssl, SSL_VERIFY_PEER, pin_verify);
+    return start_session(session);
+}
+
+/* A read-only BIO over a ByteArray, or NULL if it is too large or cannot be allocated. */
+static BIO *bytes_bio(b_lean_obj_arg bytes)
+{
+    size_t size = lean_sarray_size(bytes);
+    return size > INT_MAX ? NULL : BIO_new_mem_buf(lean_sarray_cptr(bytes), (int)size);
+}
+
+/* Whether the last queued error is PEM's for input that holds no further PEM block. */
+static int no_more_pem(void)
+{
+    unsigned long last = ERR_peek_last_error();
+    return ERR_GET_LIB(last) == ERR_LIB_PEM && ERR_GET_REASON(last) == PEM_R_NO_START_LINE;
+}
+
+lean_obj_res culvert_use_credential(b_lean_obj_arg handle, b_lean_obj_arg certificate,
+                                    b_lean_obj_arg key)
+{
+    struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
+    ERR_clear_error();
+    SSL *ssl = session->ssl;
+    BIO *bio = bytes_bio(certificate);
+    if (!bio)
+        return error(lean_sarray_size(certificate) > INT_MAX ? TLS_FAIL_ARGUMENT : TLS_FAIL_INTERNAL,
+                     "could not read the client certificate", NULL);
+    /* Parse failures are the caller's, unless OpenSSL reports that it could not allocate. */
+    X509 *leaf = PEM_read_bio_X509(bio, NULL, no_password, NULL);
+    int used = leaf && SSL_use_certificate(ssl, leaf);
+    X509_free(leaf);
+    if (!used) {
+        BIO_free(bio);
+        return error(TLS_FAIL_ARGUMENT, "invalid client certificate", NULL);
+    }
+    for (;;) {
+        X509 *intermediate = PEM_read_bio_X509(bio, NULL, no_password, NULL);
+        if (!intermediate) {
+            if (!no_more_pem()) {
+                BIO_free(bio);
+                return error(TLS_FAIL_ARGUMENT, "invalid client certificate chain", NULL);
+            }
+            ERR_clear_error();
+            break;
+        }
+        if (!SSL_add0_chain_cert(ssl, intermediate)) {
+            X509_free(intermediate);
+            BIO_free(bio);
+            return error(TLS_FAIL_INTERNAL, "could not add a client certificate to the chain", NULL);
+        }
+    }
+    BIO_free(bio);
+
+    bio = bytes_bio(key);
+    if (!bio)
+        return error(lean_sarray_size(key) > INT_MAX ? TLS_FAIL_ARGUMENT : TLS_FAIL_INTERNAL,
+                     "could not read the client private key", NULL);
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL);
+    BIO_free(bio);
+    used = pkey && SSL_use_PrivateKey(ssl, pkey);
+    EVP_PKEY_free(pkey);
+    if (!used)
+        return error(TLS_FAIL_ARGUMENT, "invalid client private key", NULL);
+    if (!SSL_check_private_key(ssl))
+        return error(TLS_FAIL_ARGUMENT, "client private key does not match its certificate", NULL);
+    return lean_io_result_mk_ok(lean_box(0));
 }
 
 lean_obj_res culvert_handshake(b_lean_obj_arg handle)
@@ -500,6 +707,36 @@ lean_obj_res culvert_end_input(b_lean_obj_arg handle)
     if (BIO_shutdown_wr(session->network) != 1)
         return error(TLS_FAIL_INTERNAL, "could not mark transport EOF", NULL);
     return lean_io_result_mk_ok(lean_box(0));
+}
+
+lean_obj_res culvert_limit_tls12(b_lean_obj_arg handle)
+{
+    struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
+    ERR_clear_error();
+    if (!SSL_set_max_proto_version(session->ssl, TLS1_2_VERSION))
+        return error(TLS_FAIL_INTERNAL, "could not limit the session to TLS 1.2", NULL);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+lean_obj_res culvert_take_input(b_lean_obj_arg handle)
+{
+    struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
+    /* Ciphertext fed to the pair but not yet read by the session waits on its read side. */
+    BIO *input = SSL_get_rbio(session->ssl);
+    size_t pending = BIO_ctrl_pending(input);
+    lean_object *bytes = lean_alloc_sarray(1, 0, pending);
+    size_t count = 0;
+    ERR_clear_error();
+    if (pending != 0 && !BIO_read_ex(input, lean_sarray_cptr(bytes), pending, &count)) {
+        lean_dec(bytes);
+        return error(TLS_FAIL_INTERNAL, "could not take unread input", NULL);
+    }
+    lean_sarray_set_size(bytes, count);
+    return lean_io_result_mk_ok(bytes);
 }
 
 /* Implements BaseIO Unit: EIO Empty erases the IO result wrapper and returns Unit. */

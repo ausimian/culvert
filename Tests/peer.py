@@ -43,6 +43,36 @@ def create_certs(directory):
     openssl(directory, "ca", "-batch", "-config", "ca.cnf", "-in", "server.csr",
             "-extfile", "server.ext", "-startdate", "20190101000000Z",
             "-enddate", "20200101000000Z", "-out", "expired.pem")
+    # A self-signed certificate with no usable name, like a device's lockdown certificate,
+    # for pinning. It is also saved as DER, and again self-signed with an expired period.
+    openssl(directory, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-days", "2", "-subj", "/CN=culvert test device",
+            "-keyout", "device.key", "-out", "device.pem")
+    openssl(directory, "x509", "-in", "device.pem", "-outform", "DER", "-out", "device.der")
+    openssl(directory, "req", "-new", "-key", "device.key", "-subj", "/CN=culvert test device",
+            "-out", "device.csr")
+    openssl(directory, "ca", "-batch", "-config", "ca.cnf", "-selfsign", "-keyfile",
+            "device.key", "-notext", "-in", "device.csr", "-startdate", "20190101000000Z",
+            "-enddate", "20200101000000Z", "-out", "device-expired.pem")
+    # Client certificates: one issued by the test CA, one through an intermediate, and the
+    # first one's key encrypted, which the client must refuse rather than prompt for.
+    (directory / "client.ext").write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n")
+    (directory / "intermediate.ext").write_text(
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n")
+    for name, subject, issuer, ext in [
+            ("client", "culvert test client", "ca", "client.ext"),
+            ("intermediate", "culvert test intermediate", "ca", "intermediate.ext"),
+            ("chained", "culvert test chained client", "intermediate", "client.ext")]:
+        openssl(directory, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-subj", f"/CN={subject}", "-keyout", f"{name}.key",
+                "-out", f"{name}.csr")
+        openssl(directory, "x509", "-req", "-in", f"{name}.csr", "-CA", f"{issuer}.pem",
+                "-CAkey", f"{issuer}.key", "-CAcreateserial", "-extfile", ext, "-days", "1",
+                "-out", f"{name}.pem")
+    (directory / "chained-bundle.pem").write_bytes(
+        (directory / "chained.pem").read_bytes() + (directory / "intermediate.pem").read_bytes())
+    openssl(directory, "pkey", "-in", "client.key", "-aes256", "-passout", "pass:culvert",
+            "-out", "client-encrypted.key")
 
 
 def run_engine(engine, directory):
@@ -106,12 +136,42 @@ def fragment_peer(raw, ctx):
     run(peer.unwrap)
 
 
+def plaintext_exchange(sock, hello_sent=False):
+    """After a handshake-only client releases its transport, talk plaintext with it."""
+    sock.settimeout(8)
+    if not hello_sent:
+        sock.sendall(b"plain hello")
+    assert read_exactly(sock, 11) == b"plain reply"
+    sock.sendall(b"bye")
+    assert sock.recv(16) == b""
+
+
+def leftover_peer(raw, ctx, greeting=b"plain hello"):
+    """Complete the handshake in memory, then send the last handshake flight and `greeting`
+    in one write, so the client receives them in one read."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    peer = ctx.wrap_bio(incoming, outgoing, server_side=True)
+    while True:
+        try:
+            peer.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            raw.sendall(outgoing.read())
+            data = raw.recv(16384)
+            if not data:
+                raise ValueError("client disconnected during TLS")
+            incoming.write(data)
+    assert peer.version() == "TLSv1.2", peer.version()
+    raw.sendall(outgoing.read() + greeting)
+    plaintext_exchange(raw, hello_sent=True)
+
+
 def serve(listener, ctx, mode, names):
     raw, _ = listener.accept()
     with raw:
         raw.settimeout(8)
         if mode in {"timeout", "cancel", "close-upgrade", "upgrade-close-first",
-                    "upgrade-expire-first"}:
+                    "upgrade-expire-first", "handshake-only-expire-before"}:
             while raw.recv(16384):
                 pass
             return
@@ -149,18 +209,36 @@ def serve(listener, ctx, mode, names):
         if mode == "fragment":
             fragment_peer(raw, ctx)
             return
+        if mode == "handshake-only-leftover":
+            leftover_peer(raw, ctx)
+            return
+        if mode == "handshake-only-oversized":
+            leftover_peer(raw, ctx, OVERSIZED)
+            return
         try:
             peer = ctx.wrap_socket(raw, server_side=True)
         except (ssl.SSLError, ConnectionResetError):
-            if mode in {"untrusted", "wrong-host", "expired", "upgrade-fail"}:
+            if mode in {"untrusted", "wrong-host", "expired", "upgrade-fail", "pinned-mismatch",
+                        "pinned-issued", "pinned-expired", "client-cert-missing",
+                        "handshake-only-rejected"}:
                 return
             raise
         with peer:
-            if mode == "ip":
+            if mode == "ip" or mode in NO_SNI:
                 assert names == [None], names
             else:
                 assert names == ["localhost"], names
-            if mode == "truncated":
+            if mode in CLIENT_AUTH:
+                subject = dict(field[0] for field in peer.getpeercert()["subject"])
+                expected = ("culvert test chained client" if mode == "client-chain"
+                            else "culvert test client")
+                assert subject["commonName"] == expected, subject
+            if mode in HANDSHAKE_ONLY:
+                # The client must not let a TLS 1.3 server send records after the handshake.
+                assert peer.version() == "TLSv1.2", peer.version()
+                plaintext_exchange(socket.socket(fileno=peer.detach()))
+                return
+            if mode in {"truncated", "pinned-truncated"}:
                 os.close(peer.detach())
                 return
             if mode in {"abort", "abort-write", "shutdown-timeout"}:
@@ -207,8 +285,15 @@ def serve(listener, ctx, mode, names):
 
 def run_case(executable, directory, mode):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    cert = "expired.pem" if mode == "expired" else "server.pem"
-    context.load_cert_chain(directory / cert, directory / "server.key")
+    cert, key = {
+        "expired": ("expired.pem", "server.key"),
+        "pinned-issued": ("server.pem", "server.key"),
+        "pinned-expired": ("device-expired.pem", "device.key"),
+    }.get(mode, ("device.pem", "device.key") if mode in NO_SNI else ("server.pem", "server.key"))
+    context.load_cert_chain(directory / cert, directory / key)
+    if mode in CLIENT_AUTH or mode in {"client-cert-missing", "handshake-only-rejected"}:
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_verify_locations(directory / "ca.pem")
     if mode == "tls12":
         context.maximum_version = ssl.TLSVersion.TLSv1_2
     names = []
@@ -238,7 +323,24 @@ CASES = [
     "cancel", "close-upgrade", "upgrade-close-first", "upgrade-expire-first", "upgrade-reset",
     "abort", "abort-write", "final-data", "shutdown-timeout",
     "shutdown-shared", "shutdown-shared-timeout",
+    "pinned", "pinned-der", "pinned-mismatch", "pinned-issued", "pinned-expired",
+    "pinned-truncated", "client-cert", "client-chain", "client-cert-missing",
+    "client-cert-pinned", "handshake-only", "handshake-only-pinned", "handshake-only-leftover",
+    "handshake-only-rejected", "handshake-only-expire-after", "handshake-only-expire-before",
+    "handshake-only-oversized",
 ]
+
+# Cases whose server requires and checks a client certificate.
+CLIENT_AUTH = {"client-cert", "client-chain", "client-cert-pinned", "handshake-only-pinned"}
+# Cases whose client pins the server's certificate, so it sends no SNI. Unless the case says
+# otherwise, the server presents the self-signed device certificate.
+NO_SNI = ({mode for mode in CASES if mode.startswith("pinned")} |
+          {"client-cert-pinned", "handshake-only-pinned"})
+# Cases whose client releases the transport for plaintext after the handshake.
+HANDSHAKE_ONLY = {"handshake-only", "handshake-only-pinned", "handshake-only-expire-after"}
+# Plaintext that the oversized case sends with the last handshake flight: more than the
+# client's BIO pair holds, in an order the client checks.
+OVERSIZED = bytes(i % 251 for i in range(200_000))
 
 
 def main():

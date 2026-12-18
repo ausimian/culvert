@@ -36,10 +36,31 @@ private def expectError (action : Async α) (expected : Culvert.Error → Bool) 
     pure true
   check found "expected an I/O error"
 
+/-- `config` with its verified peer identity replaced by `peer`. -/
+private def withPeer (config : Culvert.ClientConfig) (peer : Culvert.PeerIdentity) :
+    Culvert.ClientConfig :=
+  match config.server with
+  | .verify _ trust => { config with server := .verify peer trust }
+  | .pinned _ => config
+
+/-- `config` with its trust store replaced by `trust`. -/
+private def withTrust (config : Culvert.ClientConfig) (trust : Culvert.TrustStore) :
+    Culvert.ClientConfig :=
+  match config.server with
+  | .verify peer _ => { config with server := .verify peer trust }
+  | .pinned _ => config
+
+/-- The trust store that `config` verifies the server against. -/
+private def trustOf (config : Culvert.ClientConfig) : Culvert.TrustStore :=
+  match config.server with
+  | .verify _ trust => trust
+  | .pinned _ => .system
+
 -- X509_V_ERR_* codes from OpenSSL's x509_vfy.h.
 private def certHasExpired := 10
 private def unableToGetIssuerCertLocally := 20
 private def hostnameMismatch := 62
+private def applicationVerification := 50
 
 /-- Whether an error is a certificate verification failure with the given code. -/
 private def verification (code : Nat) : Culvert.Error → Bool
@@ -149,7 +170,7 @@ private def rawUpgrade (addr : Std.Net.SocketAddress) (config : Culvert.ClientCo
         let alert ← readExactly tcp.recv? 7
         expectError (Culvert.Socket.upgrade tcp config alert) (· matches .protocol .handshake _)
       else if mode == "upgrade-fail" then
-        expectError (Culvert.Socket.upgrade tcp { config with peer := .dns "other.test" })
+        expectError (Culvert.Socket.upgrade tcp (withPeer config (.dns "other.test")))
           (verification hostnameMismatch)
       else
         let tls ← Culvert.Socket.upgrade tcp config
@@ -540,14 +561,29 @@ private def samples : List Culvert.Error :=
 
 -- Public config types derive DecidableEq (hence BEq) and Inhabited.
 #guard (default : Culvert.ClientSettings) == ({} : Culvert.ClientSettings)
-#guard decide ((default : Culvert.ClientConfig) = { peer := default })
+#guard decide ((default : Culvert.ClientConfig) = { server := default })
 #guard (Culvert.PeerIdentity.dns "a" != .ip "127.0.0.1")
 #guard (Culvert.TrustStore.system != .pemFile "ca.pem")
+#guard (Culvert.ServerAuth.pinned "a".toUTF8 != .pinned "b".toUTF8)
+-- A pinned certificate is shown by its size.
+#guard toString (repr (Culvert.ServerAuth.pinned (ByteArray.mk #[1, 2, 3]))) ==
+  "Culvert.ServerAuth.pinned <3 bytes>"
+-- A credential's private key is never shown, alone or in the settings that hold it.
+#guard toString (repr ({ certificate := "abc".toUTF8, privateKey := "secret".toUTF8 } :
+    Culvert.ClientCredential)) == "{ certificate := <3 bytes>, privateKey := <redacted> }"
+private def secretCredential : Culvert.ClientCredential :=
+  { certificate := "abc".toUTF8, privateKey := ByteArray.mk #[115, 101, 99] }
+#guard ((toString (repr ({ credential := some secretCredential } : Culvert.ClientSettings))).splitOn
+  "115, 101, 99").length == 1
 
--- connectHost authenticates its host, so it must not accept a peer it would ignore.
+-- connectHost authenticates its host, so it must not accept server authentication it would
+-- ignore, whether in place of the trust store or of the settings.
 #guard_msgs (drop info) in
 #check_failure fun (config : Culvert.ClientConfig) =>
   Culvert.Socket.connectHost "localhost" 443 config
+#guard_msgs (drop info) in
+#check_failure fun (config : Culvert.ClientConfig) =>
+  Culvert.Socket.connectHost "localhost" 443 .system config
 
 /-- Identities that every supported OpenSSL rejects are invalid arguments. A DNS hostname
 longer than 253 bytes exceeds RFC 1035's wire limit, and IP literals are not valid DNS names. -/
@@ -588,7 +624,14 @@ private def invalidIdentities (config : Culvert.ClientConfig) : Async Unit := do
      .dns label64, .dns dns254, .dns dns256, .dns "host_name", .dns "café.test", .dns "a\x00b"] ++
     macosNumericPeers
   for peer in invalidPeers do
-    expectError (Culvert.Internal.Engine.create { config with peer }) (· matches .invalidArgument _)
+    expectError (Culvert.Internal.Engine.create (withPeer config peer)) (· matches .invalidArgument _)
+  let invalidPins : List ByteArray :=
+    [ByteArray.empty, "not a certificate".toUTF8, ByteArray.mk #[0x30, 0x03, 0x02, 0x01],
+     "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".toUTF8,
+     "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".toUTF8]
+  for pin in invalidPins do
+    expectError (Culvert.Internal.Engine.create { config with server := .pinned pin })
+      (· matches .invalidArgument _)
 
 /-- Pre-I/O config validation in `Socket.connect` and `Socket.connectHost`, plus
 `connectHost`'s address-loop error handling. None of the rejected calls may open a TCP
@@ -596,20 +639,23 @@ connection to the live single-accept listener at `addr`; the final fallback atte
 private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
     (config : Culvert.ClientConfig) : Async Unit := do
   let settings := config.toClientSettings
+  let trust := trustOf config
   let cancelled ← Std.CancellationContext.new
   cancelled.cancel .cancel
   let badConfigs : List Culvert.ClientConfig :=
     [{ config with connectTimeoutMs := 0 },
      { config with handshakeTimeoutMs := 0 },
      { config with shutdownTimeoutMs := 0 },
-     { config with peer := .dns "" },
-     { config with peer := .dns "127.0.0.1" },
-     { config with peer := .dns "0x7f000001" },
-     { config with peer := .dns "bad..host" },
-     { config with peer := .ip "invalid" },
-     { config with peer := .ip "01.2.3.4" },
-     { config with trust := .pemFile "" },
-     { config with trust := .pemFile "ca\x00.pem" }]
+     (withPeer config (.dns "")),
+     (withPeer config (.dns "127.0.0.1")),
+     (withPeer config (.dns "0x7f000001")),
+     (withPeer config (.dns "bad..host")),
+     (withPeer config (.ip "invalid")),
+     (withPeer config (.ip "01.2.3.4")),
+     (withTrust config (.pemFile "")),
+     (withTrust config (.pemFile "ca\x00.pem")),
+     { config with server := .pinned ByteArray.empty },
+     { config with credential := some { secretCredential with certificate := ByteArray.empty } }]
   for bad in badConfigs do
     expectError (Culvert.Socket.connect addr bad) (· matches .invalidArgument _)
     expectError (Culvert.Socket.connect addr bad (some cancelled)) (· matches .invalidArgument _)
@@ -623,20 +669,24 @@ private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
      String.ofList (List.replicate 256 'a')] ++
     if System.Platform.isOSX then ["0x.1", "0x10000000000000001.1"] else []
   for host in badHosts do
-    expectError (Culvert.Socket.connectHost host port settings) (· matches .invalidArgument _)
-    expectError (Culvert.Socket.connectHost host port settings (some cancelled))
+    expectError (Culvert.Socket.connectHost host port trust settings) (· matches .invalidArgument _)
+    expectError (Culvert.Socket.connectHost host port trust settings (some cancelled))
       (· matches .invalidArgument _)
 
   let badSettings : List Culvert.ClientSettings :=
     [{ settings with connectTimeoutMs := 0 },
      { settings with handshakeTimeoutMs := 0 },
-     { settings with shutdownTimeoutMs := 0 },
-     { settings with trust := .pemFile "" },
-     { settings with trust := .pemFile "ca\x00.pem" }]
+     { settings with shutdownTimeoutMs := 0 }]
+  let badTrust : List Culvert.TrustStore := [.pemFile "", .pemFile "ca\x00.pem"]
   for host in ["localhost", "nonexistent.invalid"] do
     for bad in badSettings do
-      expectError (Culvert.Socket.connectHost host port bad) (· matches .invalidArgument _)
-      expectError (Culvert.Socket.connectHost host port bad (some cancelled))
+      expectError (Culvert.Socket.connectHost host port trust bad) (· matches .invalidArgument _)
+      expectError (Culvert.Socket.connectHost host port trust bad (some cancelled))
+        (· matches .invalidArgument _)
+    for bad in badTrust do
+      expectError (Culvert.Socket.connectHost host port bad settings)
+        (· matches .invalidArgument _)
+      expectError (Culvert.Socket.connectHost host port bad settings (some cancelled))
         (· matches .invalidArgument _)
 
   let ip1 := Std.Net.IPAddr.v4 (Std.Net.IPv4Addr.ofParts 127 0 0 2)
@@ -790,9 +840,199 @@ private def disposedEngine (config : Culvert.ClientConfig) : Async Unit := do
   expectError (Culvert.Internal.Engine.feed engine "x".toUTF8 0) (· == .closed)
   expectError (Culvert.Internal.Engine.drain engine) (· == .closed)
 
+/-- Connect with the server's certificate pinned. `Tests/peer.py` serves a self-signed
+certificate with no usable name, except in `pinned-issued`, where the pin is the CA that
+issued the server's certificate. -/
+private def pinned (addr : Std.Net.SocketAddress) (caFile : String) (mode : String) :
+    Async Unit := do
+  let directory := (System.FilePath.mk caFile).parent.getD "."
+  let pin ← IO.FS.readBinFile <| directory / match mode with
+    | "pinned-der" => "device.der"
+    | "pinned-mismatch" => "server.pem"
+    | "pinned-issued" => "ca.pem"
+    | "pinned-expired" => "device-expired.pem"
+    | _ => "device.pem"
+  let config : Culvert.ClientConfig := { server := .pinned pin }
+  match mode with
+  | "pinned-mismatch" | "pinned-issued" =>
+    expectError (Culvert.Socket.connect addr config) (verification applicationVerification)
+  | "pinned-expired" =>
+    expectError (Culvert.Socket.connect addr config) (verification certHasExpired)
+  | _ =>
+    let tls ← Culvert.Socket.connect addr config
+    try
+      -- The pin overrode a verification error, so a later failure must not report one.
+      if mode == "pinned-truncated" then expectError (tls.recv? 1) (· matches .truncated _)
+      else echo tls
+    finally
+      tls.close
+
+/-- The certificate and key in the files `certificate` and `key` beside `caFile`. -/
+private def credentialFrom (caFile certificate key : String) : IO Culvert.ClientCredential := do
+  let directory := (System.FilePath.mk caFile).parent.getD "."
+  return { certificate := ← IO.FS.readBinFile (directory / certificate),
+           privateKey := ← IO.FS.readBinFile (directory / key) }
+
+/-- Connect to a server that requires a client certificate, which `Tests/peer.py` checks. -/
+private def clientAuth (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
+    (caFile : String) (mode : String) : Async Unit := do
+  let credential ← if mode == "client-chain" then
+      credentialFrom caFile "chained-bundle.pem" "chained.key"
+    else credentialFrom caFile "client.pem" "client.key"
+  let config := { config with credential := some credential }
+  let config ← if mode == "client-cert-pinned" then
+      let directory := (System.FilePath.mk caFile).parent.getD "."
+      pure { config with server := .pinned (← IO.FS.readBinFile (directory / "device.pem")) }
+    else pure config
+  if mode == "client-cert-missing" then
+    -- Under TLS 1.3 the server rejects the client after the client's handshake completes.
+    let connectAndRead : Async (Option ByteArray) := do
+      let tls ← Culvert.Socket.connect addr { config with credential := none }
+      try tls.recv? 1 finally tls.close
+    expectError connectAndRead (· matches .protocol _ _)
+  else
+    let tls ← Culvert.Socket.connect addr config
+    try echo tls finally tls.close
+
+/-- Complete a handshake with `Culvert.handshakeOnly`, then talk plaintext on the released
+transport: the server's greeting, which may begin in the bytes left over from the handshake,
+a reply and the server's farewell. In `handshake-only-leftover` the greeting arrives with the
+server's last handshake flight, so it is all left over. In `handshake-only-rejected` the
+server refuses the client, and the transport is closed. -/
+private def handshakeOnly (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
+    (caFile : String) (mode : String) : Async Unit := do
+  let config ← if mode == "handshake-only-pinned" then
+      let directory := (System.FilePath.mk caFile).parent.getD "."
+      pure { config with server := .pinned (← IO.FS.readBinFile (directory / "device.pem")),
+                         credential := some (← credentialFrom caFile "client.pem" "client.key") }
+    else pure config
+  let tcp ← TCP.Socket.Client.mk
+  try
+    tcp.connect addr
+    if mode == "handshake-only-rejected" then
+      expectError (Culvert.handshakeOnly tcp config) (· matches .protocol .handshake _)
+      expectFailure (tcp.send "plaintext".toUTF8)
+    else
+      let (plain, leftover) ← Culvert.handshakeOnly tcp config
+      let hello := "plain hello".toUTF8
+      if mode == "handshake-only-leftover" then
+        check (leftover == hello) s!"expected the greeting left over, got {leftover.size} bytes"
+      check (leftover.size ≤ hello.size) "unexpected bytes after the handshake"
+      let rest ← readExactly plain.recv? (hello.size - leftover.size)
+      check (leftover ++ rest == hello) "plaintext after the handshake differed"
+      plain.send "plain reply".toUTF8
+      check ((← readExactly plain.recv? 3) == "bye".toUTF8) "expected the server's farewell"
+  finally
+    tcp.close
+
+/-- A TCP transport that counts closes and half-closes. With `fillAfter` positive, once that
+many sends have begun its next receive fills the whole requested size. -/
+private structure Releasing where
+  tcp : TCP.Socket.Client
+  closes : IO.Ref Nat
+  shutdowns : IO.Ref Nat
+  sends : IO.Ref Nat
+  fillAfter : Nat
+  filled : IO.Ref Bool
+
+private def Releasing.new (fillAfter : Nat := 0) : IO Releasing := do
+  return ⟨← TCP.Socket.Client.mk, ← IO.mkRef 0, ← IO.mkRef 0, ← IO.mkRef 0, fillAfter,
+    ← IO.mkRef false⟩
+
+private instance : Culvert.Transport Releasing where
+  recv? t size := do
+    let some first ← t.tcp.recv? size | return none
+    -- The server sends its last flight only after the client's, so the count is current.
+    if t.fillAfter == 0 || (← t.sends.get) < t.fillAfter || (← t.filled.get) then
+      return some first
+    t.filled.set true
+    let mut data := first
+    while data.size < size.toNat do
+      let some more ← t.tcp.recv? (size - data.size.toUInt64) | break
+      data := data ++ more
+    return some data
+  sendAll t data := do
+    t.sends.modify (· + 1)
+    t.tcp.sendAll data
+  shutdown t := do
+    t.shutdowns.modify (· + 1)
+    t.tcp.shutdown
+  close t := do
+    t.closes.modify (· + 1)
+    t.tcp.close
+
+/-- Release races and an oversized final read, through the driver with a test probe.
+In `handshake-only-expire-after` the handshake deadline fires after the release has
+settled the handshake: the release stands, nothing closes or half-closes the transport, and
+no driver read is left to take the server's greeting. In `handshake-only-expire-before` it
+fires first: the call times out and closes the transport once. In
+`handshake-only-oversized` the server sends 200,000 bytes of plaintext with its last flight
+and the transport fills that read, so most of the 16 KiB chunk is plaintext that must come
+back, in order, before the rest. -/
+private def releaseRace (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
+    (mode : String) : Async Unit := do
+  let oversized := mode == "handshake-only-oversized"
+  let transport ← if oversized then Releasing.new 2 else Releasing.new
+  let probe : Culvert.Internal.HandshakeProbe := {
+    wait := fun reply _ _ => do
+      if mode == "handshake-only-expire-after" then
+        Culvert.Internal.awaitReply reply
+      throw (Culvert.Error.timeout .handshake).toIOError }
+  let probe := if oversized then {} else probe
+  try
+    transport.tcp.connect addr
+    let opened := Culvert.Internal.Session.openSession transport config ByteArray.empty none
+      (handshakeProbe := probe) (release := true)
+    if mode == "handshake-only-expire-before" then
+      expectError opened (· == .timeout .handshake)
+      check ((← transport.closes.get) == 1) "expected one transport close"
+      return
+    let session ← opened
+    let leftover ← session.released
+    check ((← transport.closes.get) == 0 && (← transport.shutdowns.get) == 0)
+      "the release closed or half-closed the transport"
+    let expected := if oversized then
+        ByteArray.mk ((Array.range 200000).map (fun i => (i % 251).toUInt8))
+      else "plain hello".toUTF8
+    if oversized then
+      check (leftover.size > 8192) s!"expected a full chunk left over, got {leftover.size} bytes"
+    check (leftover.size ≤ expected.size) "unexpected bytes after the handshake"
+    let rest ← readExactly transport.tcp.recv? (expected.size - leftover.size)
+    check (leftover ++ rest == expected) "plaintext after the handshake differed"
+    transport.tcp.send "plain reply".toUTF8
+    check ((← readExactly transport.tcp.recv? 3) == "bye".toUTF8)
+      "expected the server's farewell"
+  finally
+    transport.tcp.close
+
+/-- Credentials rejected before any I/O: empty, unparsable or encrypted parts, a key that
+does not match its certificate, of the same type or another, and a malformed intermediate.
+A valid one is accepted. -/
+private def invalidCredentials (config : Culvert.ClientConfig) (caFile : String) :
+    Async Unit := do
+  let good ← credentialFrom caFile "client.pem" "client.key"
+  let other ← credentialFrom caFile "chained.pem" "chained.key"
+  -- An RSA key for the EC certificate: OpenSSL accepts it into another slot unless checked.
+  let rsa ← credentialFrom caFile "server.pem" "server.key"
+  let encrypted ← credentialFrom caFile "client.pem" "client-encrypted.key"
+  let badPem := "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".toUTF8
+  let bad : List Culvert.ClientCredential :=
+    [{ good with certificate := ByteArray.empty }, { good with privateKey := ByteArray.empty },
+     { good with certificate := "not a certificate".toUTF8 },
+     { good with privateKey := "not a key".toUTF8 },
+     { good with certificate := badPem },
+     { good with certificate := good.certificate ++ badPem },
+     { good with privateKey := other.privateKey }, { good with privateKey := rsa.privateKey },
+     encrypted]
+  for credential in bad do
+    expectError (Culvert.Internal.Engine.create { config with credential := some credential })
+      (· matches .invalidArgument _)
+  let engine ← Culvert.Internal.Engine.create { config with credential := some good }
+  Culvert.Internal.Engine.dispose engine
+
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
-  let config : Culvert.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
+  let config : Culvert.ClientConfig := { server := .verify (.dns "localhost") (.pemFile ⟨caFile⟩) }
   match mode with
   | "starttls" | "upgrade-fail" | "prefix" | "denied" => rawUpgrade addr config mode
   | "managed" => managed addr config
@@ -807,27 +1047,36 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     expectError (Culvert.Socket.connect addr { config with handshakeTimeoutMs := 75 })
       (· == .timeout .handshake)
   | "untrusted" =>
-    expectError (Culvert.Socket.connect addr { config with trust := .system })
+    expectError (Culvert.Socket.connect addr (withTrust config (.system)))
       (verification unableToGetIssuerCertLocally)
   | "handshake-eof" =>
     expectError (Culvert.Socket.connect addr config) (· matches .protocol .handshake _)
   | "expired" =>
     expectError (Culvert.Socket.connect addr config) (verification certHasExpired)
   | "wrong-host" =>
-    expectError (Culvert.Socket.connect addr { config with peer := .dns "other.test" })
+    expectError (Culvert.Socket.connect addr (withPeer config (.dns "other.test")))
       (verification hostnameMismatch)
   | "connect-validation" =>
     connectHostValidation addr port config
+  | "pinned" | "pinned-der" | "pinned-mismatch" | "pinned-issued" | "pinned-expired"
+  | "pinned-truncated" => pinned addr caFile mode
+  | "client-cert" | "client-chain" | "client-cert-missing" | "client-cert-pinned" =>
+    clientAuth addr config caFile mode
+  | "handshake-only" | "handshake-only-pinned" | "handshake-only-leftover"
+  | "handshake-only-rejected" => handshakeOnly addr config caFile mode
+  | "handshake-only-expire-after" | "handshake-only-expire-before"
+  | "handshake-only-oversized" => releaseRace addr config mode
   | _ =>
     if mode == "ip" then
       invalidIdentities config
+      invalidCredentials config caFile
       disposedEngine config
       sharedTake
     -- connectHost takes no peer identity; the server must authenticate as the host.
     let tls ← if mode == "dns" then
-        Culvert.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
+        Culvert.Socket.connectHost "localhost" port (.pemFile ⟨caFile⟩)
       else Culvert.Socket.connect addr (if mode == "ip" then
-        { config with peer := .ip "127.0.0.1" }
+        (withPeer config (.ip "127.0.0.1"))
       else if mode == "shutdown-timeout" then { config with shutdownTimeoutMs := 75 }
       else config)
     try

@@ -43,6 +43,9 @@ private structure Shared where
   writes : Array WriteRequest := #[]
   recvResult : Option (Except IO.Error (Option ByteArray)) := none
   sendResult : Option (Except IO.Error Unit) := none
+  /-- For a session opened to release its transport after the handshake, the input that
+  arrived after the handshake, once the transport has been released. -/
+  released : Option ByteArray := none
 
 private def Shared.plainEmpty (s : Shared) : Bool :=
   s.plainOffset >= s.plain.size
@@ -174,6 +177,9 @@ structure Session (α : Type) where
   private machine : IO.Ref Machine
   private shutdownTimeout : UInt32
   private probe : ShutdownProbe
+  /-- Whether to release the transport once the handshake completes, rather than carry
+  application data over TLS. -/
+  private release : Bool
 
 variable {α : Type}
 
@@ -283,6 +289,19 @@ private def Session.finishHandshake (s : Session α) : BaseIO Unit :=
     if let some reply := st.handshake then reply.resolve (.ok ())
     return { st with handshake := none }
 
+/-- Settle the handshake by releasing the transport with `leftover`, the input that arrived
+after the handshake. It decides under the session lock, so either the release or an abort
+wins. An abort that comes first has closed the transport, and one that comes after finds
+the session ended and leaves the transport open. Ending the session stops the driver, which
+disposes of the engine without a close_notify. -/
+private def Session.finishRelease (s : Session α) (leftover : ByteArray) : BaseIO Unit :=
+  s.shared.atomically do
+    let st ← get
+    if st.terminal.isNone then
+      if let some reply := st.handshake then reply.resolve (.ok ())
+      set { st with terminal := some closedError, handshake := none, released := some leftover,
+                    revision := st.revision + 1 }
+
 private def Session.finishWrite (s : Session α) : BaseIO Unit :=
   s.change fun st => do
     if let some request := st.writes[0]? then request.reply.resolve (.ok ())
@@ -343,6 +362,13 @@ private def Session.advance (s : Session α) (st : Shared) (m : Machine)
     return none
   | .handshakeFlush =>
     if m.sending then return none
+    if s.release then
+      -- A read still in flight would take bytes that now belong to the caller.
+      if m.reading then
+        throw (Error.internal "a transport read was in flight at release").toIOError
+      let unread ← Engine.takeInput s.engine
+      s.finishRelease (unread ++ m.input.extract m.inputOffset m.input.size)
+      return some m
     s.finishHandshake
     return some { m with phase := .open }
   | .shutdownFlush =>
@@ -448,16 +474,19 @@ The handshake has one result, settled under the session lock by whichever comes 
 completion, a failure, expiry or cancellation of the deadline, or `Session.close`. A later
 outcome does not replace it. `attach` receives the session before any I/O, so its owner can
 close it during the handshake; if `attach` throws, the session is aborted with that error.
-`probe` and `handshakeProbe` are test seams; leave them at their defaults. -/
+`probe` and `handshakeProbe` are test seams; leave them at their defaults.
+
+With `release`, the session negotiates at most TLS 1.2 and, once the handshake completes,
+ends without a close_notify and leaves the transport open for the caller; `released` then
+returns the input that arrived after the handshake. -/
 def Session.openSession [ops : Transport α] (transport : α) (config : ClientConfig)
     (initialCiphertext : ByteArray) (cancel : Option Std.CancellationContext)
     (probe : ShutdownProbe := {}) (attach : Session α → IO Unit := fun _ => pure ())
-    (handshakeProbe : HandshakeProbe := {}) : Async (Session α) := do
+    (handshakeProbe : HandshakeProbe := {}) (release : Bool := false) : Async (Session α) := do
   let (s, reply) ← try
     validateTimeout config.handshakeTimeoutMs .handshake
     validateTimeout config.shutdownTimeoutMs .shutdown
-    Engine.validatePeer config.peer
-    discard <| Engine.validateTrust config.trust
+    Engine.validateConfig config
     if initialCiphertext.size > 65536 then
       throw (Error.invalidArgument "read-ahead exceeds 65536 bytes").toIOError
     if let some ctx := cancel then
@@ -465,8 +494,9 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
     let reply ← IO.Promise.new
     let shared ← Std.Mutex.new { handshake := some reply }
     let machine ← IO.mkRef { input := initialCiphertext }
-    let engine ← Engine.create config
-    pure (Session.mk transport ops engine shared machine config.shutdownTimeoutMs probe, reply)
+    let engine ← Engine.create config (limitTLS12 := release)
+    pure (Session.mk transport ops engine shared machine config.shutdownTimeoutMs probe release,
+      reply)
   catch error =>
     closeQuietly (ops.close transport)
     throw error
@@ -484,6 +514,13 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
   catch error =>
     closeQuietly (s.abort error)
     throw error
+
+/-- The input that arrived after the handshake of a session opened with `release`, once
+`openSession` has returned it. -/
+def Session.released (s : Session α) : IO ByteArray := do
+  let some leftover := (← s.shared.atomically get).released
+    | throw (Error.internal "the session has not released its transport").toIOError
+  return leftover
 
 /-- Queue buffers for encryption and wait until their ciphertext has been sent. Fails if
 the session has ended, shutdown has begun or completed, or eight writes are queued. -/

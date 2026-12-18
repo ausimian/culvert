@@ -213,7 +213,7 @@ instance : Culvert.Transport (IO.Ref Bool) where
 def main : IO Unit := do
   let closed ← IO.mkRef false
   let verified ← try
-    let socket ← (Culvert.Stream.upgrade closed { peer := .ip "invalid IP" }).block
+    let socket ← (Culvert.Stream.upgrade closed { server := .verify (.ip "invalid IP") }).block
     socket.close
     pure false
   catch err =>
@@ -224,13 +224,29 @@ def main : IO Unit := do
     throw (IO.userError "expected native certificate identity rejection and transport cleanup")
   let missing ← try
     let socket ← (Culvert.Stream.upgrade closed
-      { peer := .dns "localhost", trust := .pemFile "/nonexistent/culvert-ca.pem" }).block
+      { server := .verify (.dns "localhost") (.pemFile "/nonexistent/culvert-ca.pem") }).block
     socket.close
     pure false
   catch err =>
     pure (Culvert.Error.ofIOError? err matches some (.trustStore _))
   unless missing do
     throw (IO.userError "expected a trust store error for a missing CA file")
+
+  -- The public API for lockdown-style sessions: pinning, a client credential and the
+  -- handshake-only mode. A failed handshake-only call closes the transport.
+  closed.set false
+  let credential : Culvert.ClientCredential :=
+    { certificate := "certificate".toUTF8, privateKey := "key".toUTF8 }
+  let released ← try
+    let _ ← (Culvert.handshakeOnly closed
+      { server := .pinned "not a certificate".toUTF8, credential := some credential }).block
+    pure false
+  catch err =>
+    match Culvert.Error.ofIOError? err with
+    | some (.invalidArgument _) => closed.get
+    | _ => pure false
+  unless released do
+    throw (IO.userError "expected handshakeOnly to reject the pin and close the transport")
 
 #eval main
 """)

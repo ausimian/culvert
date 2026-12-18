@@ -158,15 +158,43 @@ def validateTrust (trust : TrustStore) : IO String :=
     else
       pure path
 
-/-- Create a session for the peer identity and trust store in `config`. Validates peer
-identity syntax and PEM path syntax before invoking the native shim. -/
-def create (config : ClientConfig) : IO Handle := do
-  validatePeer config.peer
-  let ca ← validateTrust config.trust
-  let (name, ip) := match config.peer with
-    | .dns name => (name, false)
-    | .ip address => (address, true)
-  native .handshake (OpenSSL.create name ip ca)
+/-- Validate `config` before any network I/O or native session setup, without touching the
+filesystem. -/
+def validateConfig (config : ClientConfig) : IO Unit := do
+  match config.server with
+  | .verify peer trust =>
+    validatePeer peer
+    discard <| validateTrust trust
+  | .pinned certificate =>
+    if certificate.isEmpty then
+      throw (Error.invalidArgument "pinned certificate is empty").toIOError
+  if let some credential := config.credential then
+    if credential.certificate.isEmpty then
+      throw (Error.invalidArgument "client certificate is empty").toIOError
+    if credential.privateKey.isEmpty then
+      throw (Error.invalidArgument "client private key is empty").toIOError
+
+/-- Create a session that authenticates the server as `config` requires, at most TLS 1.2
+when `limitTLS12` is set. Validates the configuration before invoking the native shim. -/
+def create (config : ClientConfig) (limitTLS12 : Bool := false) : IO Handle := do
+  validateConfig config
+  let handle ← match config.server with
+    | .verify peer trust =>
+      let ca ← validateTrust trust
+      let (name, ip) := match peer with
+        | .dns name => (name, false)
+        | .ip address => (address, true)
+      native .handshake (OpenSSL.create name ip ca)
+    | .pinned certificate => native .handshake (OpenSSL.createPinned certificate)
+  try
+    if let some credential := config.credential then
+      native .handshake
+        (OpenSSL.useCredential handle credential.certificate credential.privateKey)
+    if limitTLS12 then native .handshake (OpenSSL.limitTLS12 handle)
+  catch error =>
+    OpenSSL.dispose handle
+    throw error
+  return handle
 
 /-- Advance the client handshake. -/
 def handshake (h : Handle) : IO Step := native .handshake (OpenSSL.handshake h) >>= decode
@@ -187,6 +215,9 @@ def feed (h : Handle) (data : ByteArray) (offset : Nat) : IO Nat :=
 
 /-- Take all ciphertext waiting to be sent to the peer. -/
 def drain (h : Handle) : IO ByteArray := native .write (OpenSSL.drain h)
+
+/-- Take the input fed to the session that it has not read. -/
+def takeInput (h : Handle) : IO ByteArray := native .handshake (OpenSSL.takeInput h)
 
 /-- Mark the end of incoming ciphertext after the transport reaches EOF. -/
 def endInput (h : Handle) : IO Unit := native .read (OpenSSL.endInput h)

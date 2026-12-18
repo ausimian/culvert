@@ -30,6 +30,18 @@ selects the system trust store. -/
 @[extern "culvert_create"]
 opaque create (identity : @& String) (isIp : Bool) (caFile : @& String) : IO Handle
 
+/-- Create a client session that accepts only a server certificate whose DER encoding
+equals `certificate`, given as one certificate in PEM or DER. It uses no trust store, name
+check or SNI. -/
+@[extern "culvert_create_pinned"]
+opaque createPinned (certificate : @& ByteArray) : IO Handle
+
+/-- Present `certificate`, PEM optionally followed by intermediates, and its PEM
+`privateKey` if the server requests a client certificate. Call before the handshake. -/
+@[extern "culvert_use_credential"]
+opaque useCredential (session : @& Handle) (certificate : @& ByteArray)
+    (privateKey : @& ByteArray) : IO Unit
+
 /-- Advance the client handshake. -/
 @[extern "culvert_handshake"]
 opaque handshake (session : @& Handle) : IO Result
@@ -59,6 +71,14 @@ opaque drain (session : @& Handle) : IO ByteArray
 /-- Mark the end of incoming ciphertext after the transport reaches EOF. -/
 @[extern "culvert_end_input"]
 opaque endInput (session : @& Handle) : IO Unit
+
+/-- Limit the session to TLS 1.2 at most. Call before the handshake. -/
+@[extern "culvert_limit_tls12"]
+opaque limitTLS12 (session : @& Handle) : IO Unit
+
+/-- Take the input fed to the session that it has not read. -/
+@[extern "culvert_take_input"]
+opaque takeInput (session : @& Handle) : IO ByteArray
 
 /-- Free the native session immediately. Calls on one handle, including this one, must not
 overlap. A later `dispose` does nothing, and any other later operation on the handle fails

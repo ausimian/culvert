@@ -20,12 +20,46 @@ inductive TrustStore where
   | pemFile (path : System.FilePath)
   deriving DecidableEq, Repr, Inhabited
 
-/-- TLS client settings other than the peer identity: the trust store and deadlines.
-`Socket.connectHost` takes these and authenticates the hostname it resolves. Timeouts must
-be positive. -/
+/-- How the client authenticates the server. -/
+inductive ServerAuth where
+  /-- Verify the server's certificate chain against `trust`, and check that the certificate
+  names `peer`. A DNS name is also sent via SNI. -/
+  | verify (peer : PeerIdentity) (trust : TrustStore := .system)
+  /-- Accept only a server whose certificate is `certificate`, byte for byte, given as one
+  certificate in PEM or DER. The pin replaces chain verification, so the certificate may be
+  self-signed or have an untrusted issuer, but it must be within its validity period. No
+  name is checked or sent via SNI. A certificate the pinned one issued is rejected. -/
+  | pinned (certificate : ByteArray)
+  deriving DecidableEq, Inhabited
+
+/-- Shows a pinned certificate by its size, not its bytes. -/
+instance : Repr ServerAuth where
+  reprPrec auth prec := Repr.addAppParen (match auth with
+    | .verify peer trust =>
+      .text "Culvert.ServerAuth.verify " ++ reprArg peer ++ .text " " ++ reprArg trust
+    | .pinned certificate =>
+      .text s!"Culvert.ServerAuth.pinned <{certificate.size} bytes>") prec
+
+/-- A certificate and private key that the client presents when the server requests one. -/
+structure ClientCredential where
+  /-- The client's certificate in PEM, optionally followed by intermediate certificates
+  to send with it. -/
+  certificate : ByteArray
+  /-- The private key for `certificate`, in unencrypted PEM. -/
+  privateKey : ByteArray
+  deriving DecidableEq, Inhabited
+
+/-- Shows the certificate by its size and redacts the private key. -/
+instance : Repr ClientCredential where
+  reprPrec credential _ :=
+    .text s!"\{ certificate := <{credential.certificate.size} bytes>, privateKey := <redacted> }"
+
+/-- TLS client settings other than server authentication: an optional client credential
+and the deadlines. `Socket.connectHost` takes these and authenticates the hostname it
+resolves. Timeouts must be positive. -/
 structure ClientSettings where
-  /-- The certificate authorities used to verify the server's chain. -/
-  trust : TrustStore := .system
+  /-- The certificate and key to present if the server requests client authentication. -/
+  credential : Option ClientCredential := none
   /-- The TCP connect deadline in milliseconds for `Socket.connect`. In
   `Socket.connectHost` it bounds DNS resolution and every address attempt together.
   Upgrading an existing transport ignores it. -/
@@ -39,12 +73,12 @@ structure ClientSettings where
   shutdownTimeoutMs : UInt32 := 5000
   deriving DecidableEq, Repr, Inhabited
 
-/-- Authenticated TLS client settings: the `ClientSettings` plus the identity the server
-must prove. Fields of both can be given together, as in
-`{ peer := .dns "example.org", trust := .system }`. -/
+/-- Authenticated TLS client settings: the `ClientSettings` plus how to authenticate the
+server. Fields of both can be given together, as in
+`{ server := .verify (.dns "example.org"), handshakeTimeoutMs := 5000 }`. -/
 structure ClientConfig extends ClientSettings where
-  /-- The identity the server certificate must match. -/
-  peer : PeerIdentity
+  /-- How the server must authenticate. -/
+  server : ServerAuth
   deriving DecidableEq, Repr, Inhabited
 
 end Culvert
