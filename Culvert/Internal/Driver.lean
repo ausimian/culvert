@@ -456,8 +456,7 @@ def Session.openSession [ops : Transport α] (transport : α) (config : ClientCo
   let (s, reply) ← try
     validateTimeout config.handshakeTimeoutMs .handshake
     validateTimeout config.shutdownTimeoutMs .shutdown
-    Engine.validatePeer config.peer
-    discard <| Engine.validateTrust config.trust
+    Engine.validateConfig config
     if initialCiphertext.size > 65536 then
       throw (Error.invalidArgument "read-ahead exceeds 65536 bytes").toIOError
     if let some ctx := cancel then

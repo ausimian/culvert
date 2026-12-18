@@ -36,6 +36,23 @@ private def expectError (action : Async α) (expected : Culvert.Error → Bool) 
     pure true
   check found "expected an I/O error"
 
+/-- `config` with its verified peer identity replaced by `peer`. -/
+private def withPeer (config : Culvert.ClientConfig) (peer : Culvert.PeerIdentity) :
+    Culvert.ClientConfig :=
+  match config.server with
+  | .verify _ trust => { config with server := .verify peer trust }
+
+/-- `config` with its trust store replaced by `trust`. -/
+private def withTrust (config : Culvert.ClientConfig) (trust : Culvert.TrustStore) :
+    Culvert.ClientConfig :=
+  match config.server with
+  | .verify peer _ => { config with server := .verify peer trust }
+
+/-- The trust store that `config` verifies the server against. -/
+private def trustOf (config : Culvert.ClientConfig) : Culvert.TrustStore :=
+  match config.server with
+  | .verify _ trust => trust
+
 -- X509_V_ERR_* codes from OpenSSL's x509_vfy.h.
 private def certHasExpired := 10
 private def unableToGetIssuerCertLocally := 20
@@ -149,7 +166,7 @@ private def rawUpgrade (addr : Std.Net.SocketAddress) (config : Culvert.ClientCo
         let alert ← readExactly tcp.recv? 7
         expectError (Culvert.Socket.upgrade tcp config alert) (· matches .protocol .handshake _)
       else if mode == "upgrade-fail" then
-        expectError (Culvert.Socket.upgrade tcp { config with peer := .dns "other.test" })
+        expectError (Culvert.Socket.upgrade tcp (withPeer config (.dns "other.test")))
           (verification hostnameMismatch)
       else
         let tls ← Culvert.Socket.upgrade tcp config
@@ -540,14 +557,18 @@ private def samples : List Culvert.Error :=
 
 -- Public config types derive DecidableEq (hence BEq) and Inhabited.
 #guard (default : Culvert.ClientSettings) == ({} : Culvert.ClientSettings)
-#guard decide ((default : Culvert.ClientConfig) = { peer := default })
+#guard decide ((default : Culvert.ClientConfig) = { server := default })
 #guard (Culvert.PeerIdentity.dns "a" != .ip "127.0.0.1")
 #guard (Culvert.TrustStore.system != .pemFile "ca.pem")
 
--- connectHost authenticates its host, so it must not accept a peer it would ignore.
+-- connectHost authenticates its host, so it must not accept server authentication it would
+-- ignore, whether in place of the trust store or of the settings.
 #guard_msgs (drop info) in
 #check_failure fun (config : Culvert.ClientConfig) =>
   Culvert.Socket.connectHost "localhost" 443 config
+#guard_msgs (drop info) in
+#check_failure fun (config : Culvert.ClientConfig) =>
+  Culvert.Socket.connectHost "localhost" 443 .system config
 
 /-- Identities that every supported OpenSSL rejects are invalid arguments. A DNS hostname
 longer than 253 bytes exceeds RFC 1035's wire limit, and IP literals are not valid DNS names. -/
@@ -588,7 +609,7 @@ private def invalidIdentities (config : Culvert.ClientConfig) : Async Unit := do
      .dns label64, .dns dns254, .dns dns256, .dns "host_name", .dns "café.test", .dns "a\x00b"] ++
     macosNumericPeers
   for peer in invalidPeers do
-    expectError (Culvert.Internal.Engine.create { config with peer }) (· matches .invalidArgument _)
+    expectError (Culvert.Internal.Engine.create (withPeer config peer)) (· matches .invalidArgument _)
 
 /-- Pre-I/O config validation in `Socket.connect` and `Socket.connectHost`, plus
 `connectHost`'s address-loop error handling. None of the rejected calls may open a TCP
@@ -596,20 +617,21 @@ connection to the live single-accept listener at `addr`; the final fallback atte
 private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
     (config : Culvert.ClientConfig) : Async Unit := do
   let settings := config.toClientSettings
+  let trust := trustOf config
   let cancelled ← Std.CancellationContext.new
   cancelled.cancel .cancel
   let badConfigs : List Culvert.ClientConfig :=
     [{ config with connectTimeoutMs := 0 },
      { config with handshakeTimeoutMs := 0 },
      { config with shutdownTimeoutMs := 0 },
-     { config with peer := .dns "" },
-     { config with peer := .dns "127.0.0.1" },
-     { config with peer := .dns "0x7f000001" },
-     { config with peer := .dns "bad..host" },
-     { config with peer := .ip "invalid" },
-     { config with peer := .ip "01.2.3.4" },
-     { config with trust := .pemFile "" },
-     { config with trust := .pemFile "ca\x00.pem" }]
+     (withPeer config (.dns "")),
+     (withPeer config (.dns "127.0.0.1")),
+     (withPeer config (.dns "0x7f000001")),
+     (withPeer config (.dns "bad..host")),
+     (withPeer config (.ip "invalid")),
+     (withPeer config (.ip "01.2.3.4")),
+     (withTrust config (.pemFile "")),
+     (withTrust config (.pemFile "ca\x00.pem"))]
   for bad in badConfigs do
     expectError (Culvert.Socket.connect addr bad) (· matches .invalidArgument _)
     expectError (Culvert.Socket.connect addr bad (some cancelled)) (· matches .invalidArgument _)
@@ -623,20 +645,24 @@ private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
      String.ofList (List.replicate 256 'a')] ++
     if System.Platform.isOSX then ["0x.1", "0x10000000000000001.1"] else []
   for host in badHosts do
-    expectError (Culvert.Socket.connectHost host port settings) (· matches .invalidArgument _)
-    expectError (Culvert.Socket.connectHost host port settings (some cancelled))
+    expectError (Culvert.Socket.connectHost host port trust settings) (· matches .invalidArgument _)
+    expectError (Culvert.Socket.connectHost host port trust settings (some cancelled))
       (· matches .invalidArgument _)
 
   let badSettings : List Culvert.ClientSettings :=
     [{ settings with connectTimeoutMs := 0 },
      { settings with handshakeTimeoutMs := 0 },
-     { settings with shutdownTimeoutMs := 0 },
-     { settings with trust := .pemFile "" },
-     { settings with trust := .pemFile "ca\x00.pem" }]
+     { settings with shutdownTimeoutMs := 0 }]
+  let badTrust : List Culvert.TrustStore := [.pemFile "", .pemFile "ca\x00.pem"]
   for host in ["localhost", "nonexistent.invalid"] do
     for bad in badSettings do
-      expectError (Culvert.Socket.connectHost host port bad) (· matches .invalidArgument _)
-      expectError (Culvert.Socket.connectHost host port bad (some cancelled))
+      expectError (Culvert.Socket.connectHost host port trust bad) (· matches .invalidArgument _)
+      expectError (Culvert.Socket.connectHost host port trust bad (some cancelled))
+        (· matches .invalidArgument _)
+    for bad in badTrust do
+      expectError (Culvert.Socket.connectHost host port bad settings)
+        (· matches .invalidArgument _)
+      expectError (Culvert.Socket.connectHost host port bad settings (some cancelled))
         (· matches .invalidArgument _)
 
   let ip1 := Std.Net.IPAddr.v4 (Std.Net.IPv4Addr.ofParts 127 0 0 2)
@@ -792,7 +818,7 @@ private def disposedEngine (config : Culvert.ClientConfig) : Async Unit := do
 
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
-  let config : Culvert.ClientConfig := { peer := .dns "localhost", trust := .pemFile ⟨caFile⟩ }
+  let config : Culvert.ClientConfig := { server := .verify (.dns "localhost") (.pemFile ⟨caFile⟩) }
   match mode with
   | "starttls" | "upgrade-fail" | "prefix" | "denied" => rawUpgrade addr config mode
   | "managed" => managed addr config
@@ -807,14 +833,14 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     expectError (Culvert.Socket.connect addr { config with handshakeTimeoutMs := 75 })
       (· == .timeout .handshake)
   | "untrusted" =>
-    expectError (Culvert.Socket.connect addr { config with trust := .system })
+    expectError (Culvert.Socket.connect addr (withTrust config (.system)))
       (verification unableToGetIssuerCertLocally)
   | "handshake-eof" =>
     expectError (Culvert.Socket.connect addr config) (· matches .protocol .handshake _)
   | "expired" =>
     expectError (Culvert.Socket.connect addr config) (verification certHasExpired)
   | "wrong-host" =>
-    expectError (Culvert.Socket.connect addr { config with peer := .dns "other.test" })
+    expectError (Culvert.Socket.connect addr (withPeer config (.dns "other.test")))
       (verification hostnameMismatch)
   | "connect-validation" =>
     connectHostValidation addr port config
@@ -825,9 +851,9 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
       sharedTake
     -- connectHost takes no peer identity; the server must authenticate as the host.
     let tls ← if mode == "dns" then
-        Culvert.Socket.connectHost "localhost" port { trust := .pemFile ⟨caFile⟩ }
+        Culvert.Socket.connectHost "localhost" port (.pemFile ⟨caFile⟩)
       else Culvert.Socket.connect addr (if mode == "ip" then
-        { config with peer := .ip "127.0.0.1" }
+        (withPeer config (.ip "127.0.0.1"))
       else if mode == "shutdown-timeout" then { config with shutdownTimeoutMs := 75 }
       else config)
     try

@@ -22,8 +22,7 @@ private def validateConnectConfig (config : ClientConfig) : IO Unit := do
   Internal.validateTimeout config.connectTimeoutMs .connect
   Internal.validateTimeout config.handshakeTimeoutMs .handshake
   Internal.validateTimeout config.shutdownTimeoutMs .shutdown
-  Internal.Engine.validatePeer config.peer
-  discard <| Internal.Engine.validateTrust config.trust
+  Internal.Engine.validateConfig config
 
 /-- Upgrade TCP after the application finishes its plaintext negotiation. -/
 def upgrade (tcp : TCP.Socket.Client) (config : ClientConfig)
@@ -87,13 +86,15 @@ private def connectAddresses (addresses : Array Std.Net.IPAddr) (port : UInt16)
   throw last
 
 /-- Resolve a hostname and try its TCP addresses within one connect deadline.
-The server must authenticate as `host`, which is also sent via SNI, so `settings`
-carries no peer identity. To reuse a `ClientConfig`, pass `config.toClientSettings`.
-An update such as `{ config with trust := .system }` here also builds `ClientSettings`,
-so it likewise ignores `config.peer`. -/
-def connectHost (host : String) (port : UInt16) (settings : ClientSettings := {})
+The server must present a certificate for `host` that chains to `trust`, and `host` is
+also sent via SNI, so `settings` carries no server authentication. To reuse a
+`ClientConfig`'s deadlines, pass `config.toClientSettings`. An update such as
+`{ config with handshakeTimeoutMs := 5000 }` here also builds `ClientSettings`, so it
+likewise ignores `config.server`. -/
+def connectHost (host : String) (port : UInt16) (trust : TrustStore := .system)
+    (settings : ClientSettings := {})
     (cancel : Option Std.CancellationContext := none) : Async Socket := do
-  let config : ClientConfig := { settings with peer := .dns host }
+  let config : ClientConfig := { settings with server := .verify (.dns host) trust }
   validateConnectConfig config
   if let some ctx := cancel then
     if ← ctx.isCancelled then throw (Error.cancelled .connect).toIOError

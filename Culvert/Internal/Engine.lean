@@ -158,15 +158,25 @@ def validateTrust (trust : TrustStore) : IO String :=
     else
       pure path
 
-/-- Create a session for the peer identity and trust store in `config`. Validates peer
-identity syntax and PEM path syntax before invoking the native shim. -/
+/-- Validate `config` before any network I/O or native session setup, without touching the
+filesystem. -/
+def validateConfig (config : ClientConfig) : IO Unit := do
+  match config.server with
+  | .verify peer trust =>
+    validatePeer peer
+    discard <| validateTrust trust
+
+/-- Create a session that authenticates the server as `config` requires. Validates the
+configuration before invoking the native shim. -/
 def create (config : ClientConfig) : IO Handle := do
-  validatePeer config.peer
-  let ca ← validateTrust config.trust
-  let (name, ip) := match config.peer with
-    | .dns name => (name, false)
-    | .ip address => (address, true)
-  native .handshake (OpenSSL.create name ip ca)
+  validateConfig config
+  match config.server with
+  | .verify peer trust =>
+    let ca ← validateTrust trust
+    let (name, ip) := match peer with
+      | .dns name => (name, false)
+      | .ip address => (address, true)
+    native .handshake (OpenSSL.create name ip ca)
 
 /-- Advance the client handshake. -/
 def handshake (h : Handle) : IO Step := native .handshake (OpenSSL.handshake h) >>= decode

@@ -20,12 +20,17 @@ inductive TrustStore where
   | pemFile (path : System.FilePath)
   deriving DecidableEq, Repr, Inhabited
 
-/-- TLS client settings other than the peer identity: the trust store and deadlines.
+/-- How the client authenticates the server. -/
+inductive ServerAuth where
+  /-- Verify the server's certificate chain against `trust`, and check that the certificate
+  names `peer`. A DNS name is also sent via SNI. -/
+  | verify (peer : PeerIdentity) (trust : TrustStore := .system)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- TLS client settings other than server authentication: the deadlines.
 `Socket.connectHost` takes these and authenticates the hostname it resolves. Timeouts must
 be positive. -/
 structure ClientSettings where
-  /-- The certificate authorities used to verify the server's chain. -/
-  trust : TrustStore := .system
   /-- The TCP connect deadline in milliseconds for `Socket.connect`. In
   `Socket.connectHost` it bounds DNS resolution and every address attempt together.
   Upgrading an existing transport ignores it. -/
@@ -39,12 +44,12 @@ structure ClientSettings where
   shutdownTimeoutMs : UInt32 := 5000
   deriving DecidableEq, Repr, Inhabited
 
-/-- Authenticated TLS client settings: the `ClientSettings` plus the identity the server
-must prove. Fields of both can be given together, as in
-`{ peer := .dns "example.org", trust := .system }`. -/
+/-- Authenticated TLS client settings: the `ClientSettings` plus how to authenticate the
+server. Fields of both can be given together, as in
+`{ server := .verify (.dns "example.org"), handshakeTimeoutMs := 5000 }`. -/
 structure ClientConfig extends ClientSettings where
-  /-- The identity the server certificate must match. -/
-  peer : PeerIdentity
+  /-- How the server must authenticate. -/
+  server : ServerAuth
   deriving DecidableEq, Repr, Inhabited
 
 end Culvert
