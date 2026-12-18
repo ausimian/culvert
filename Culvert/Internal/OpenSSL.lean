@@ -36,6 +36,12 @@ check or SNI. -/
 @[extern "culvert_create_pinned"]
 opaque createPinned (certificate : @& ByteArray) : IO Handle
 
+/-- Present `certificate`, PEM optionally followed by intermediates, and its PEM
+`privateKey` if the server requests a client certificate. Call before the handshake. -/
+@[extern "culvert_use_credential"]
+opaque useCredential (session : @& Handle) (certificate : @& ByteArray)
+    (privateKey : @& ByteArray) : IO Unit
+
 /-- Advance the client handshake. -/
 @[extern "culvert_handshake"]
 opaque handshake (session : @& Handle) : IO Result

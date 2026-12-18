@@ -510,6 +510,73 @@ lean_obj_res culvert_create_pinned(b_lean_obj_arg certificate)
     return start_session(session);
 }
 
+/* A read-only BIO over a ByteArray, or NULL if it is too large or cannot be allocated. */
+static BIO *bytes_bio(b_lean_obj_arg bytes)
+{
+    size_t size = lean_sarray_size(bytes);
+    return size > INT_MAX ? NULL : BIO_new_mem_buf(lean_sarray_cptr(bytes), (int)size);
+}
+
+/* Whether the last queued error is PEM's for input that holds no further PEM block. */
+static int no_more_pem(void)
+{
+    unsigned long last = ERR_peek_last_error();
+    return ERR_GET_LIB(last) == ERR_LIB_PEM && ERR_GET_REASON(last) == PEM_R_NO_START_LINE;
+}
+
+lean_obj_res culvert_use_credential(b_lean_obj_arg handle, b_lean_obj_arg certificate,
+                                    b_lean_obj_arg key)
+{
+    struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
+    ERR_clear_error();
+    SSL *ssl = session->ssl;
+    BIO *bio = bytes_bio(certificate);
+    if (!bio)
+        return error(lean_sarray_size(certificate) > INT_MAX ? TLS_FAIL_ARGUMENT : TLS_FAIL_INTERNAL,
+                     "could not read the client certificate", NULL);
+    /* Parse failures are the caller's, unless OpenSSL reports that it could not allocate. */
+    X509 *leaf = PEM_read_bio_X509(bio, NULL, no_password, NULL);
+    int used = leaf && SSL_use_certificate(ssl, leaf);
+    X509_free(leaf);
+    if (!used) {
+        BIO_free(bio);
+        return error(TLS_FAIL_ARGUMENT, "invalid client certificate", NULL);
+    }
+    for (;;) {
+        X509 *intermediate = PEM_read_bio_X509(bio, NULL, no_password, NULL);
+        if (!intermediate) {
+            if (!no_more_pem()) {
+                BIO_free(bio);
+                return error(TLS_FAIL_ARGUMENT, "invalid client certificate chain", NULL);
+            }
+            ERR_clear_error();
+            break;
+        }
+        if (!SSL_add0_chain_cert(ssl, intermediate)) {
+            X509_free(intermediate);
+            BIO_free(bio);
+            return error(TLS_FAIL_INTERNAL, "could not add a client certificate to the chain", NULL);
+        }
+    }
+    BIO_free(bio);
+
+    bio = bytes_bio(key);
+    if (!bio)
+        return error(lean_sarray_size(key) > INT_MAX ? TLS_FAIL_ARGUMENT : TLS_FAIL_INTERNAL,
+                     "could not read the client private key", NULL);
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL);
+    BIO_free(bio);
+    used = pkey && SSL_use_PrivateKey(ssl, pkey);
+    EVP_PKEY_free(pkey);
+    if (!used)
+        return error(TLS_FAIL_ARGUMENT, "invalid client private key", NULL);
+    if (!SSL_check_private_key(ssl))
+        return error(TLS_FAIL_ARGUMENT, "client private key does not match its certificate", NULL);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
 lean_obj_res culvert_handshake(b_lean_obj_arg handle)
 {
     struct session *session = lean_get_external_data(handle);

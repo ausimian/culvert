@@ -568,6 +568,13 @@ private def samples : List Culvert.Error :=
 -- A pinned certificate is shown by its size.
 #guard toString (repr (Culvert.ServerAuth.pinned (ByteArray.mk #[1, 2, 3]))) ==
   "Culvert.ServerAuth.pinned <3 bytes>"
+-- A credential's private key is never shown, alone or in the settings that hold it.
+#guard toString (repr ({ certificate := "abc".toUTF8, privateKey := "secret".toUTF8 } :
+    Culvert.ClientCredential)) == "{ certificate := <3 bytes>, privateKey := <redacted> }"
+private def secretCredential : Culvert.ClientCredential :=
+  { certificate := "abc".toUTF8, privateKey := ByteArray.mk #[115, 101, 99] }
+#guard ((toString (repr ({ credential := some secretCredential } : Culvert.ClientSettings))).splitOn
+  "115, 101, 99").length == 1
 
 -- connectHost authenticates its host, so it must not accept server authentication it would
 -- ignore, whether in place of the trust store or of the settings.
@@ -647,7 +654,8 @@ private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
      (withPeer config (.ip "01.2.3.4")),
      (withTrust config (.pemFile "")),
      (withTrust config (.pemFile "ca\x00.pem")),
-     { config with server := .pinned ByteArray.empty }]
+     { config with server := .pinned ByteArray.empty },
+     { config with credential := some { secretCredential with certificate := ByteArray.empty } }]
   for bad in badConfigs do
     expectError (Culvert.Socket.connect addr bad) (· matches .invalidArgument _)
     expectError (Culvert.Socket.connect addr bad (some cancelled)) (· matches .invalidArgument _)
@@ -859,6 +867,58 @@ private def pinned (addr : Std.Net.SocketAddress) (caFile : String) (mode : Stri
     finally
       tls.close
 
+/-- The certificate and key in the files `certificate` and `key` beside `caFile`. -/
+private def credentialFrom (caFile certificate key : String) : IO Culvert.ClientCredential := do
+  let directory := (System.FilePath.mk caFile).parent.getD "."
+  return { certificate := ← IO.FS.readBinFile (directory / certificate),
+           privateKey := ← IO.FS.readBinFile (directory / key) }
+
+/-- Connect to a server that requires a client certificate, which `Tests/peer.py` checks. -/
+private def clientAuth (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
+    (caFile : String) (mode : String) : Async Unit := do
+  let credential ← if mode == "client-chain" then
+      credentialFrom caFile "chained-bundle.pem" "chained.key"
+    else credentialFrom caFile "client.pem" "client.key"
+  let config := { config with credential := some credential }
+  let config ← if mode == "client-cert-pinned" then
+      let directory := (System.FilePath.mk caFile).parent.getD "."
+      pure { config with server := .pinned (← IO.FS.readBinFile (directory / "device.pem")) }
+    else pure config
+  if mode == "client-cert-missing" then
+    -- Under TLS 1.3 the server rejects the client after the client's handshake completes.
+    let connectAndRead : Async (Option ByteArray) := do
+      let tls ← Culvert.Socket.connect addr { config with credential := none }
+      try tls.recv? 1 finally tls.close
+    expectError connectAndRead (· matches .protocol _ _)
+  else
+    let tls ← Culvert.Socket.connect addr config
+    try echo tls finally tls.close
+
+/-- Credentials rejected before any I/O: empty, unparsable or encrypted parts, a key that
+does not match its certificate, of the same type or another, and a malformed intermediate.
+A valid one is accepted. -/
+private def invalidCredentials (config : Culvert.ClientConfig) (caFile : String) :
+    Async Unit := do
+  let good ← credentialFrom caFile "client.pem" "client.key"
+  let other ← credentialFrom caFile "chained.pem" "chained.key"
+  -- An RSA key for the EC certificate: OpenSSL accepts it into another slot unless checked.
+  let rsa ← credentialFrom caFile "server.pem" "server.key"
+  let encrypted ← credentialFrom caFile "client.pem" "client-encrypted.key"
+  let badPem := "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".toUTF8
+  let bad : List Culvert.ClientCredential :=
+    [{ good with certificate := ByteArray.empty }, { good with privateKey := ByteArray.empty },
+     { good with certificate := "not a certificate".toUTF8 },
+     { good with privateKey := "not a key".toUTF8 },
+     { good with certificate := badPem },
+     { good with certificate := good.certificate ++ badPem },
+     { good with privateKey := other.privateKey }, { good with privateKey := rsa.privateKey },
+     encrypted]
+  for credential in bad do
+    expectError (Culvert.Internal.Engine.create { config with credential := some credential })
+      (· matches .invalidArgument _)
+  let engine ← Culvert.Internal.Engine.create { config with credential := some good }
+  Culvert.Internal.Engine.dispose engine
+
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
   let config : Culvert.ClientConfig := { server := .verify (.dns "localhost") (.pemFile ⟨caFile⟩) }
@@ -889,9 +949,12 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     connectHostValidation addr port config
   | "pinned" | "pinned-der" | "pinned-mismatch" | "pinned-issued" | "pinned-expired"
   | "pinned-truncated" => pinned addr caFile mode
+  | "client-cert" | "client-chain" | "client-cert-missing" | "client-cert-pinned" =>
+    clientAuth addr config caFile mode
   | _ =>
     if mode == "ip" then
       invalidIdentities config
+      invalidCredentials config caFile
       disposedEngine config
       sharedTake
     -- connectHost takes no peer identity; the server must authenticate as the host.

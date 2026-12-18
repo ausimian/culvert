@@ -238,7 +238,7 @@ static void use_after_dispose(lean_object *client)
     lean_object *results[] = {
         culvert_handshake(client), culvert_read(client), culvert_write(client, bytes, 0),
         culvert_shutdown(client), culvert_feed(client, bytes, 0), culvert_drain(client),
-        culvert_end_input(client),
+        culvert_end_input(client), culvert_use_credential(client, bytes, bytes),
     };
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i) {
         assert(failure_kind(results[i]) == TLS_FAIL_CLOSED);
@@ -280,6 +280,45 @@ static void allocation_failures(const struct session_args *args)
             assert(failed && failure_kind(result) == TLS_FAIL_INTERNAL);
             lean_dec(result);
         }
+        if (!failed)
+            return;
+    }
+}
+
+/* Whether `result` failed with `text` in its details. */
+static int failure_mentions(lean_object *result, const char *text)
+{
+    lean_object *error = lean_io_result_get_error(result);
+    return strstr(lean_string_cstr(lean_ctor_get(error, 0)), text) != NULL;
+}
+
+/* Fail each OpenSSL allocation in turn while adding a credential to a new session. A failure
+   is internal, except that OpenSSL decodes a certificate's public key lazily, when its size
+   is checked, and reports a failed allocation there as a decode error or as unknown security
+   bits, either followed by "ee key too small". A malformed key raises the same errors, so
+   those stay argument failures. */
+static void credential_allocation_failures(lean_object *host, lean_object *ca,
+                                           lean_object *certificate, lean_object *key)
+{
+    for (long n = 0;; ++n) {
+        assert(n < 100000);
+        lean_object *client = take(culvert_create(host, 0, ca));
+        countdown = n;
+        lean_object *result = culvert_use_credential(client, certificate, key);
+        int failed = countdown < 0;
+        countdown = -1;
+        if (lean_io_result_is_ok(result))
+            lean_dec(result);
+        else {
+            enum tls_failure kind = failure_kind(result);
+            int lazy_key = failure_mentions(result, "ee key too small") &&
+                           (failure_mentions(result, "decode error") ||
+                            failure_mentions(result, "unknown security bits"));
+            assert(failed && (kind == TLS_FAIL_INTERNAL || (lazy_key && kind == TLS_FAIL_ARGUMENT)));
+            lean_dec(result);
+        }
+        assert(culvert_dispose(client) == lean_box(0));
+        lean_dec(client);
         if (!failed)
             return;
     }
@@ -426,8 +465,17 @@ int main(int argc, char **argv)
     lean_object *pin = read_file(argv[2]);
     exchange(take(culvert_create_pinned(pin)), ctx, 1);
     allocation_failures(&(struct session_args){.pinned = pin});
-    lean_dec(pin);
     assert(pem_loads == 2 && system_loads == 1);
+
+    /* A credential is presented only on request, so this server, which asks for none, still
+       completes the handshake. Parsing it is not the caller's fault on allocation failure. */
+    lean_object *key = read_file(argv[3]);
+    lean_object *presenting = take(culvert_create(host, 0, ca));
+    lean_dec(take(culvert_use_credential(presenting, pin, key)));
+    exchange(presenting, ctx, 1);
+    credential_allocation_failures(host, ca, pin, key);
+    lean_dec(key);
+    lean_dec(pin);
 
     lean_object *client = take(culvert_create(host, 0, ca));
     assert(culvert_dispose(client) == lean_box(0));

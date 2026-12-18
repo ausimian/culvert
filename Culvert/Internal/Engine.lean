@@ -168,19 +168,32 @@ def validateConfig (config : ClientConfig) : IO Unit := do
   | .pinned certificate =>
     if certificate.isEmpty then
       throw (Error.invalidArgument "pinned certificate is empty").toIOError
+  if let some credential := config.credential then
+    if credential.certificate.isEmpty then
+      throw (Error.invalidArgument "client certificate is empty").toIOError
+    if credential.privateKey.isEmpty then
+      throw (Error.invalidArgument "client private key is empty").toIOError
 
 /-- Create a session that authenticates the server as `config` requires. Validates the
 configuration before invoking the native shim. -/
 def create (config : ClientConfig) : IO Handle := do
   validateConfig config
-  match config.server with
-  | .verify peer trust =>
-    let ca ← validateTrust trust
-    let (name, ip) := match peer with
-      | .dns name => (name, false)
-      | .ip address => (address, true)
-    native .handshake (OpenSSL.create name ip ca)
-  | .pinned certificate => native .handshake (OpenSSL.createPinned certificate)
+  let handle ← match config.server with
+    | .verify peer trust =>
+      let ca ← validateTrust trust
+      let (name, ip) := match peer with
+        | .dns name => (name, false)
+        | .ip address => (address, true)
+      native .handshake (OpenSSL.create name ip ca)
+    | .pinned certificate => native .handshake (OpenSSL.createPinned certificate)
+  if let some credential := config.credential then
+    try
+      native .handshake
+        (OpenSSL.useCredential handle credential.certificate credential.privateKey)
+    catch error =>
+      OpenSSL.dispose handle
+      throw error
+  return handle
 
 /-- Advance the client handshake. -/
 def handshake (h : Handle) : IO Step := native .handshake (OpenSSL.handshake h) >>= decode

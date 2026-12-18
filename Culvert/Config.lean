@@ -40,10 +40,26 @@ instance : Repr ServerAuth where
     | .pinned certificate =>
       .text s!"Culvert.ServerAuth.pinned <{certificate.size} bytes>") prec
 
-/-- TLS client settings other than server authentication: the deadlines.
-`Socket.connectHost` takes these and authenticates the hostname it resolves. Timeouts must
-be positive. -/
+/-- A certificate and private key that the client presents when the server requests one. -/
+structure ClientCredential where
+  /-- The client's certificate in PEM, optionally followed by intermediate certificates
+  to send with it. -/
+  certificate : ByteArray
+  /-- The private key for `certificate`, in unencrypted PEM. -/
+  privateKey : ByteArray
+  deriving DecidableEq, Inhabited
+
+/-- Shows the certificate by its size and redacts the private key. -/
+instance : Repr ClientCredential where
+  reprPrec credential _ :=
+    .text s!"\{ certificate := <{credential.certificate.size} bytes>, privateKey := <redacted> }"
+
+/-- TLS client settings other than server authentication: an optional client credential
+and the deadlines. `Socket.connectHost` takes these and authenticates the hostname it
+resolves. Timeouts must be positive. -/
 structure ClientSettings where
+  /-- The certificate and key to present if the server requests client authentication. -/
+  credential : Option ClientCredential := none
   /-- The TCP connect deadline in milliseconds for `Socket.connect`. In
   `Socket.connectHost` it bounds DNS resolution and every address attempt together.
   Upgrading an existing transport ignores it. -/

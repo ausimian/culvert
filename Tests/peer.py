@@ -54,6 +54,25 @@ def create_certs(directory):
     openssl(directory, "ca", "-batch", "-config", "ca.cnf", "-selfsign", "-keyfile",
             "device.key", "-notext", "-in", "device.csr", "-startdate", "20190101000000Z",
             "-enddate", "20200101000000Z", "-out", "device-expired.pem")
+    # Client certificates: one issued by the test CA, one through an intermediate, and the
+    # first one's key encrypted, which the client must refuse rather than prompt for.
+    (directory / "client.ext").write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n")
+    (directory / "intermediate.ext").write_text(
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n")
+    for name, subject, issuer, ext in [
+            ("client", "culvert test client", "ca", "client.ext"),
+            ("intermediate", "culvert test intermediate", "ca", "intermediate.ext"),
+            ("chained", "culvert test chained client", "intermediate", "client.ext")]:
+        openssl(directory, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-subj", f"/CN={subject}", "-keyout", f"{name}.key",
+                "-out", f"{name}.csr")
+        openssl(directory, "x509", "-req", "-in", f"{name}.csr", "-CA", f"{issuer}.pem",
+                "-CAkey", f"{issuer}.key", "-CAcreateserial", "-extfile", ext, "-days", "1",
+                "-out", f"{name}.pem")
+    (directory / "chained-bundle.pem").write_bytes(
+        (directory / "chained.pem").read_bytes() + (directory / "intermediate.pem").read_bytes())
+    openssl(directory, "pkey", "-in", "client.key", "-aes256", "-passout", "pass:culvert",
+            "-out", "client-encrypted.key")
 
 
 def run_engine(engine, directory):
@@ -164,14 +183,19 @@ def serve(listener, ctx, mode, names):
             peer = ctx.wrap_socket(raw, server_side=True)
         except (ssl.SSLError, ConnectionResetError):
             if mode in {"untrusted", "wrong-host", "expired", "upgrade-fail", "pinned-mismatch",
-                        "pinned-issued", "pinned-expired"}:
+                        "pinned-issued", "pinned-expired", "client-cert-missing"}:
                 return
             raise
         with peer:
-            if mode == "ip" or mode in PINNED:
+            if mode == "ip" or mode in NO_SNI:
                 assert names == [None], names
             else:
                 assert names == ["localhost"], names
+            if mode in CLIENT_AUTH:
+                subject = dict(field[0] for field in peer.getpeercert()["subject"])
+                expected = ("culvert test chained client" if mode == "client-chain"
+                            else "culvert test client")
+                assert subject["commonName"] == expected, subject
             if mode in {"truncated", "pinned-truncated"}:
                 os.close(peer.detach())
                 return
@@ -223,8 +247,11 @@ def run_case(executable, directory, mode):
         "expired": ("expired.pem", "server.key"),
         "pinned-issued": ("server.pem", "server.key"),
         "pinned-expired": ("device-expired.pem", "device.key"),
-    }.get(mode, ("device.pem", "device.key") if mode in PINNED else ("server.pem", "server.key"))
+    }.get(mode, ("device.pem", "device.key") if mode in NO_SNI else ("server.pem", "server.key"))
     context.load_cert_chain(directory / cert, directory / key)
+    if mode in CLIENT_AUTH or mode == "client-cert-missing":
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_verify_locations(directory / "ca.pem")
     if mode == "tls12":
         context.maximum_version = ssl.TLSVersion.TLSv1_2
     names = []
@@ -255,11 +282,15 @@ CASES = [
     "abort", "abort-write", "final-data", "shutdown-timeout",
     "shutdown-shared", "shutdown-shared-timeout",
     "pinned", "pinned-der", "pinned-mismatch", "pinned-issued", "pinned-expired",
-    "pinned-truncated",
+    "pinned-truncated", "client-cert", "client-chain", "client-cert-missing",
+    "client-cert-pinned",
 ]
 
-# Cases whose client pins the server's certificate, so it sends no SNI.
-PINNED = {mode for mode in CASES if mode.startswith("pinned")}
+# Cases whose server requires and checks a client certificate.
+CLIENT_AUTH = {"client-cert", "client-chain", "client-cert-pinned"}
+# Cases whose client pins the server's certificate, so it sends no SNI. Unless the case says
+# otherwise, the server presents the self-signed device certificate.
+NO_SNI = {mode for mode in CASES if mode.startswith("pinned")} | {"client-cert-pinned"}
 
 
 def main():
