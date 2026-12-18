@@ -4,7 +4,7 @@ Culvert is an independent Lean 4 library for asynchronous TLS clients and STARTT
 
 ## Build
 
-The project pins Lean **4.37.0-rc2**, which provides explicit TCP socket close. Install [elan](https://github.com/leanprover/elan), a C compiler, `pkg-config`, and OpenSSL **3.5 or later** with development headers. CI tests the OpenSSL 3.5 LTS series and OpenSSL 4.x. Use the 3.5 LTS series for new deployments.
+The project pins Lean **4.37.1**, which provides explicit TCP socket close. Install [elan](https://github.com/leanprover/elan), a C compiler, `pkg-config`, and OpenSSL **3.5 or later** with development headers. CI tests the OpenSSL 3.5 LTS series and OpenSSL 4.x. Use the 3.5 LTS series for new deployments.
 
 On Debian 13, install `build-essential pkg-config libssl-dev libzstd-dev zlib1g-dev ca-certificates`. On macOS, install the Homebrew packages and build the library. To build against OpenSSL 4, use `openssl@4` in place of `openssl@3`.
 
