@@ -78,10 +78,28 @@ static void append(char *message, size_t size, size_t *used, const char *part)
         *used += (size_t)n < size - *used ? (size_t)n : size - 1 - *used;
 }
 
+/* Whether `queued` only reports that a lower layer failed, as "ASN1 lib" or a nested ASN.1
+   error does. Since OpenSSL 3.1 a failed allocation queues no error of its own, so a chain
+   that starts with one of these has nothing beneath it, whereas malformed input starts with
+   a reason that names the problem. */
+static int reports_nothing_beneath(unsigned long queued)
+{
+    if (ERR_SYSTEM_ERROR(queued))
+        return 0;
+    int reason = ERR_GET_REASON(queued);
+    if (!(ERR_GET_RFLAGS(queued) & ERR_RFLAG_COMMON))
+        return 0;
+    /* The common reasons below 256 are the ERR_R_*_LIB codes, one for each library. */
+    int base = reason & ((1 << ERR_RFLAGS_OFFSET) - 1);
+    return base < 256 || reason == ERR_R_NESTED_ASN1_ERROR;
+}
+
 /* Raise a failure of `kind`, and drain the OpenSSL error queue into its details. A failed
    SSL operation is reclassified as a verification failure or a truncation when OpenSSL
    reports one, and a trust-store or argument failure as internal when OpenSSL could not
-   allocate, since parsing a caller's input can fail for either reason. */
+   allocate, since parsing a caller's input can fail for either reason. OpenSSL 4 reports
+   the allocation; for an argument OpenSSL 3 leaves only an error chain with nothing beneath
+   it. */
 static lean_obj_res error(enum tls_failure kind, const char *summary, SSL *ssl)
 {
     char message[1024];
@@ -97,6 +115,8 @@ static lean_obj_res error(enum tls_failure kind, const char *summary, SSL *ssl)
             code = (uint32_t)verify << 8;
         append(message, sizeof(message), &used, X509_verify_cert_error_string(verify));
     }
+    if (kind == TLS_FAIL_ARGUMENT && reports_nothing_beneath(ERR_peek_error()))
+        kind = TLS_FAIL_INTERNAL;
     for (unsigned long queued; (queued = ERR_get_error()) != 0;) {
         if (kind == TLS_FAIL_PROTOCOL && ERR_GET_LIB(queued) == ERR_LIB_SSL &&
             ERR_GET_REASON(queued) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
