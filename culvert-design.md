@@ -344,7 +344,7 @@ Graceful TLS shutdown is different: send TLS close_notify, flush it, handle peer
 - Separate transport address (possibly an IP) from expected peer identity.
 - Use bounded buffers, deadlines and explicit cancellation; do not log application plaintext, private keys or session secrets.
 - Reject unexpected transport EOF unless a narrowly documented policy justifies a different behavior. Do not turn TLS alerts or failures into a clean EOF.
-- ALPN, client certificates, server certificates, session resumption and platform trust-store integration can be layered onto the configuration as needed. Early data is out of scope.
+- ALPN, session resumption and platform trust-store integration can be layered onto the configuration as needed. Client certificates, certificate pinning and a handshake-only mode that returns the transport for plaintext now exist. Early data is out of scope.
 
 ## 10. Implementation and testing roadmap
 

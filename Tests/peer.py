@@ -136,6 +136,36 @@ def fragment_peer(raw, ctx):
     run(peer.unwrap)
 
 
+def plaintext_exchange(sock, hello_sent=False):
+    """After a handshake-only client releases its transport, talk plaintext with it."""
+    sock.settimeout(8)
+    if not hello_sent:
+        sock.sendall(b"plain hello")
+    assert read_exactly(sock, 11) == b"plain reply"
+    sock.sendall(b"bye")
+    assert sock.recv(16) == b""
+
+
+def leftover_peer(raw, ctx):
+    """Complete the handshake in memory, then send the last handshake flight and the first
+    plaintext in one write, so the client receives them in one read."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    peer = ctx.wrap_bio(incoming, outgoing, server_side=True)
+    while True:
+        try:
+            peer.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            raw.sendall(outgoing.read())
+            data = raw.recv(16384)
+            if not data:
+                raise ValueError("client disconnected during TLS")
+            incoming.write(data)
+    assert peer.version() == "TLSv1.2", peer.version()
+    raw.sendall(outgoing.read() + b"plain hello")
+    plaintext_exchange(raw, hello_sent=True)
+
+
 def serve(listener, ctx, mode, names):
     raw, _ = listener.accept()
     with raw:
@@ -179,11 +209,15 @@ def serve(listener, ctx, mode, names):
         if mode == "fragment":
             fragment_peer(raw, ctx)
             return
+        if mode == "handshake-only-leftover":
+            leftover_peer(raw, ctx)
+            return
         try:
             peer = ctx.wrap_socket(raw, server_side=True)
         except (ssl.SSLError, ConnectionResetError):
             if mode in {"untrusted", "wrong-host", "expired", "upgrade-fail", "pinned-mismatch",
-                        "pinned-issued", "pinned-expired", "client-cert-missing"}:
+                        "pinned-issued", "pinned-expired", "client-cert-missing",
+                        "handshake-only-rejected"}:
                 return
             raise
         with peer:
@@ -196,6 +230,11 @@ def serve(listener, ctx, mode, names):
                 expected = ("culvert test chained client" if mode == "client-chain"
                             else "culvert test client")
                 assert subject["commonName"] == expected, subject
+            if mode in HANDSHAKE_ONLY:
+                # The client must not let a TLS 1.3 server send records after the handshake.
+                assert peer.version() == "TLSv1.2", peer.version()
+                plaintext_exchange(socket.socket(fileno=peer.detach()))
+                return
             if mode in {"truncated", "pinned-truncated"}:
                 os.close(peer.detach())
                 return
@@ -249,7 +288,7 @@ def run_case(executable, directory, mode):
         "pinned-expired": ("device-expired.pem", "device.key"),
     }.get(mode, ("device.pem", "device.key") if mode in NO_SNI else ("server.pem", "server.key"))
     context.load_cert_chain(directory / cert, directory / key)
-    if mode in CLIENT_AUTH or mode == "client-cert-missing":
+    if mode in CLIENT_AUTH or mode in {"client-cert-missing", "handshake-only-rejected"}:
         context.verify_mode = ssl.CERT_REQUIRED
         context.load_verify_locations(directory / "ca.pem")
     if mode == "tls12":
@@ -283,14 +322,18 @@ CASES = [
     "shutdown-shared", "shutdown-shared-timeout",
     "pinned", "pinned-der", "pinned-mismatch", "pinned-issued", "pinned-expired",
     "pinned-truncated", "client-cert", "client-chain", "client-cert-missing",
-    "client-cert-pinned",
+    "client-cert-pinned", "handshake-only", "handshake-only-pinned", "handshake-only-leftover",
+    "handshake-only-rejected",
 ]
 
 # Cases whose server requires and checks a client certificate.
-CLIENT_AUTH = {"client-cert", "client-chain", "client-cert-pinned"}
+CLIENT_AUTH = {"client-cert", "client-chain", "client-cert-pinned", "handshake-only-pinned"}
 # Cases whose client pins the server's certificate, so it sends no SNI. Unless the case says
 # otherwise, the server presents the self-signed device certificate.
-NO_SNI = {mode for mode in CASES if mode.startswith("pinned")} | {"client-cert-pinned"}
+NO_SNI = ({mode for mode in CASES if mode.startswith("pinned")} |
+          {"client-cert-pinned", "handshake-only-pinned"})
+# Cases whose client releases the transport for plaintext after the handshake.
+HANDSHAKE_ONLY = {"handshake-only", "handshake-only-pinned"}
 
 
 def main():

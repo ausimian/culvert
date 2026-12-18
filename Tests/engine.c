@@ -239,6 +239,7 @@ static void use_after_dispose(lean_object *client)
         culvert_handshake(client), culvert_read(client), culvert_write(client, bytes, 0),
         culvert_shutdown(client), culvert_feed(client, bytes, 0), culvert_drain(client),
         culvert_end_input(client), culvert_use_credential(client, bytes, bytes),
+        culvert_limit_tls12(client), culvert_take_input(client),
     };
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i) {
         assert(failure_kind(results[i]) == TLS_FAIL_CLOSED);

@@ -72,6 +72,14 @@ opaque drain (session : @& Handle) : IO ByteArray
 @[extern "culvert_end_input"]
 opaque endInput (session : @& Handle) : IO Unit
 
+/-- Limit the session to TLS 1.2 at most. Call before the handshake. -/
+@[extern "culvert_limit_tls12"]
+opaque limitTLS12 (session : @& Handle) : IO Unit
+
+/-- Take the input fed to the session that it has not read. -/
+@[extern "culvert_take_input"]
+opaque takeInput (session : @& Handle) : IO ByteArray
+
 /-- Free the native session immediately. Calls on one handle, including this one, must not
 overlap. A later `dispose` does nothing, and any other later operation on the handle fails
 with the shim's `TLS_FAIL_CLOSED` kind instead of using the freed session. -/

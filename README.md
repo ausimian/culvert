@@ -58,6 +58,10 @@ Use `Culvert.Connection.connect` for a library-owned connection. Send the protoc
 
 With an existing `Std.Async.TCP.Socket.Client`, call `Culvert.Socket.upgrade tcp config readAhead` after the same protocol steps. Finish all plaintext I/O first and relinquish other aliases. Pass any bytes already read after the plaintext boundary as `readAhead`, up to 64 KiB. Upgrade takes ownership and closes the transport on failure. After successful upgrade, use the TLS stream for all I/O.
 
+## Handshake only
+
+Some protocols require a TLS handshake but then carry plaintext on the same connection. For these, `Culvert.handshakeOnly transport config readAhead` completes the handshake, authenticating the server as `config` requires, and returns the transport along with any bytes that arrived after the handshake. Those bytes come before anything the transport delivers next. The handshake negotiates at most TLS 1.2, because a TLS 1.3 server can send records such as session tickets after its handshake. The session ends without a close_notify. On failure, deadline expiry or cancellation the transport is closed, as with upgrade. On success the transport belongs to the caller again.
+
 ## Stream behavior
 
 - `recv?` returns up to the requested positive size. Decrypted data can come in smaller chunks. `none` means the peer sent an authenticated `close_notify`. An abrupt TCP EOF raises `Culvert.Error.truncated`.

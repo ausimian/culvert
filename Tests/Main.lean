@@ -894,6 +894,37 @@ private def clientAuth (addr : Std.Net.SocketAddress) (config : Culvert.ClientCo
     let tls ← Culvert.Socket.connect addr config
     try echo tls finally tls.close
 
+/-- Complete a handshake with `Culvert.handshakeOnly`, then talk plaintext on the released
+transport: the server's greeting, which may begin in the bytes left over from the handshake,
+a reply and the server's farewell. In `handshake-only-leftover` the greeting arrives with the
+server's last handshake flight, so it is all left over. In `handshake-only-rejected` the
+server refuses the client, and the transport is closed. -/
+private def handshakeOnly (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
+    (caFile : String) (mode : String) : Async Unit := do
+  let config ← if mode == "handshake-only-pinned" then
+      let directory := (System.FilePath.mk caFile).parent.getD "."
+      pure { config with server := .pinned (← IO.FS.readBinFile (directory / "device.pem")),
+                         credential := some (← credentialFrom caFile "client.pem" "client.key") }
+    else pure config
+  let tcp ← TCP.Socket.Client.mk
+  try
+    tcp.connect addr
+    if mode == "handshake-only-rejected" then
+      expectError (Culvert.handshakeOnly tcp config) (· matches .protocol .handshake _)
+      expectFailure (tcp.send "plaintext".toUTF8)
+    else
+      let (plain, leftover) ← Culvert.handshakeOnly tcp config
+      let hello := "plain hello".toUTF8
+      if mode == "handshake-only-leftover" then
+        check (leftover == hello) s!"expected the greeting left over, got {leftover.size} bytes"
+      check (leftover.size ≤ hello.size) "unexpected bytes after the handshake"
+      let rest ← readExactly plain.recv? (hello.size - leftover.size)
+      check (leftover ++ rest == hello) "plaintext after the handshake differed"
+      plain.send "plain reply".toUTF8
+      check ((← readExactly plain.recv? 3) == "bye".toUTF8) "expected the server's farewell"
+  finally
+    tcp.close
+
 /-- Credentials rejected before any I/O: empty, unparsable or encrypted parts, a key that
 does not match its certificate, of the same type or another, and a malformed intermediate.
 A valid one is accepted. -/
@@ -951,6 +982,8 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
   | "pinned-truncated" => pinned addr caFile mode
   | "client-cert" | "client-chain" | "client-cert-missing" | "client-cert-pinned" =>
     clientAuth addr config caFile mode
+  | "handshake-only" | "handshake-only-pinned" | "handshake-only-leftover"
+  | "handshake-only-rejected" => handshakeOnly addr config caFile mode
   | _ =>
     if mode == "ip" then
       invalidIdentities config

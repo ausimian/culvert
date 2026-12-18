@@ -689,6 +689,36 @@ lean_obj_res culvert_end_input(b_lean_obj_arg handle)
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+lean_obj_res culvert_limit_tls12(b_lean_obj_arg handle)
+{
+    struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
+    ERR_clear_error();
+    if (!SSL_set_max_proto_version(session->ssl, TLS1_2_VERSION))
+        return error(TLS_FAIL_INTERNAL, "could not limit the session to TLS 1.2", NULL);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+lean_obj_res culvert_take_input(b_lean_obj_arg handle)
+{
+    struct session *session = lean_get_external_data(handle);
+    if (!session->ssl)
+        return disposed();
+    /* Ciphertext fed to the pair but not yet read by the session waits on its read side. */
+    BIO *input = SSL_get_rbio(session->ssl);
+    size_t pending = BIO_ctrl_pending(input);
+    lean_object *bytes = lean_alloc_sarray(1, 0, pending);
+    size_t count = 0;
+    ERR_clear_error();
+    if (pending != 0 && !BIO_read_ex(input, lean_sarray_cptr(bytes), pending, &count)) {
+        lean_dec(bytes);
+        return error(TLS_FAIL_INTERNAL, "could not take unread input", NULL);
+    }
+    lean_sarray_set_size(bytes, count);
+    return lean_io_result_mk_ok(bytes);
+}
+
 /* Implements BaseIO Unit: EIO Empty erases the IO result wrapper and returns Unit. */
 lean_obj_res culvert_dispose(b_lean_obj_arg handle)
 {

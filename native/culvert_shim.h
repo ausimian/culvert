@@ -40,6 +40,10 @@ LEAN_EXPORT lean_obj_res culvert_feed(b_lean_obj_arg handle, b_lean_obj_arg byte
                                         size_t offset);
 LEAN_EXPORT lean_obj_res culvert_drain(b_lean_obj_arg handle);
 LEAN_EXPORT lean_obj_res culvert_end_input(b_lean_obj_arg handle);
+/* Limit the session to TLS 1.2 at most. Implements IO Unit. Call before the handshake. */
+LEAN_EXPORT lean_obj_res culvert_limit_tls12(b_lean_obj_arg handle);
+/* Take the input fed to the session that it has not read, as a ByteArray. */
+LEAN_EXPORT lean_obj_res culvert_take_input(b_lean_obj_arg handle);
 LEAN_EXPORT lean_obj_res culvert_dispose(b_lean_obj_arg handle);
 
 #endif
