@@ -146,9 +146,9 @@ def plaintext_exchange(sock, hello_sent=False):
     assert sock.recv(16) == b""
 
 
-def leftover_peer(raw, ctx):
-    """Complete the handshake in memory, then send the last handshake flight and the first
-    plaintext in one write, so the client receives them in one read."""
+def leftover_peer(raw, ctx, greeting=b"plain hello"):
+    """Complete the handshake in memory, then send the last handshake flight and `greeting`
+    in one write, so the client receives them in one read."""
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     peer = ctx.wrap_bio(incoming, outgoing, server_side=True)
     while True:
@@ -162,7 +162,7 @@ def leftover_peer(raw, ctx):
                 raise ValueError("client disconnected during TLS")
             incoming.write(data)
     assert peer.version() == "TLSv1.2", peer.version()
-    raw.sendall(outgoing.read() + b"plain hello")
+    raw.sendall(outgoing.read() + greeting)
     plaintext_exchange(raw, hello_sent=True)
 
 
@@ -171,7 +171,7 @@ def serve(listener, ctx, mode, names):
     with raw:
         raw.settimeout(8)
         if mode in {"timeout", "cancel", "close-upgrade", "upgrade-close-first",
-                    "upgrade-expire-first"}:
+                    "upgrade-expire-first", "handshake-only-expire-before"}:
             while raw.recv(16384):
                 pass
             return
@@ -211,6 +211,9 @@ def serve(listener, ctx, mode, names):
             return
         if mode == "handshake-only-leftover":
             leftover_peer(raw, ctx)
+            return
+        if mode == "handshake-only-oversized":
+            leftover_peer(raw, ctx, OVERSIZED)
             return
         try:
             peer = ctx.wrap_socket(raw, server_side=True)
@@ -323,7 +326,8 @@ CASES = [
     "pinned", "pinned-der", "pinned-mismatch", "pinned-issued", "pinned-expired",
     "pinned-truncated", "client-cert", "client-chain", "client-cert-missing",
     "client-cert-pinned", "handshake-only", "handshake-only-pinned", "handshake-only-leftover",
-    "handshake-only-rejected",
+    "handshake-only-rejected", "handshake-only-expire-after", "handshake-only-expire-before",
+    "handshake-only-oversized",
 ]
 
 # Cases whose server requires and checks a client certificate.
@@ -333,7 +337,10 @@ CLIENT_AUTH = {"client-cert", "client-chain", "client-cert-pinned", "handshake-o
 NO_SNI = ({mode for mode in CASES if mode.startswith("pinned")} |
           {"client-cert-pinned", "handshake-only-pinned"})
 # Cases whose client releases the transport for plaintext after the handshake.
-HANDSHAKE_ONLY = {"handshake-only", "handshake-only-pinned"}
+HANDSHAKE_ONLY = {"handshake-only", "handshake-only-pinned", "handshake-only-expire-after"}
+# Plaintext that the oversized case sends with the last handshake flight: more than the
+# client's BIO pair holds, in an order the client checks.
+OVERSIZED = bytes(i % 251 for i in range(200_000))
 
 
 def main():

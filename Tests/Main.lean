@@ -925,6 +925,86 @@ private def handshakeOnly (addr : Std.Net.SocketAddress) (config : Culvert.Clien
   finally
     tcp.close
 
+/-- A TCP transport that counts closes and half-closes. With `fillAfter` positive, once that
+many sends have begun its next receive fills the whole requested size. -/
+private structure Releasing where
+  tcp : TCP.Socket.Client
+  closes : IO.Ref Nat
+  shutdowns : IO.Ref Nat
+  sends : IO.Ref Nat
+  fillAfter : Nat
+  filled : IO.Ref Bool
+
+private def Releasing.new (fillAfter : Nat := 0) : IO Releasing := do
+  return ⟨← TCP.Socket.Client.mk, ← IO.mkRef 0, ← IO.mkRef 0, ← IO.mkRef 0, fillAfter,
+    ← IO.mkRef false⟩
+
+private instance : Culvert.Transport Releasing where
+  recv? t size := do
+    let some first ← t.tcp.recv? size | return none
+    -- The server sends its last flight only after the client's, so the count is current.
+    if t.fillAfter == 0 || (← t.sends.get) < t.fillAfter || (← t.filled.get) then
+      return some first
+    t.filled.set true
+    let mut data := first
+    while data.size < size.toNat do
+      let some more ← t.tcp.recv? (size - data.size.toUInt64) | break
+      data := data ++ more
+    return some data
+  sendAll t data := do
+    t.sends.modify (· + 1)
+    t.tcp.sendAll data
+  shutdown t := do
+    t.shutdowns.modify (· + 1)
+    t.tcp.shutdown
+  close t := do
+    t.closes.modify (· + 1)
+    t.tcp.close
+
+/-- Release races and an oversized final read, through the driver with a test probe.
+In `handshake-only-expire-after` the handshake deadline fires after the release has
+settled the handshake: the release stands, nothing closes or half-closes the transport, and
+no driver read is left to take the server's greeting. In `handshake-only-expire-before` it
+fires first: the call times out and closes the transport once. In
+`handshake-only-oversized` the server sends 200,000 bytes of plaintext with its last flight
+and the transport fills that read, so most of the 16 KiB chunk is plaintext that must come
+back, in order, before the rest. -/
+private def releaseRace (addr : Std.Net.SocketAddress) (config : Culvert.ClientConfig)
+    (mode : String) : Async Unit := do
+  let oversized := mode == "handshake-only-oversized"
+  let transport ← if oversized then Releasing.new 2 else Releasing.new
+  let probe : Culvert.Internal.HandshakeProbe := {
+    wait := fun reply _ _ => do
+      if mode == "handshake-only-expire-after" then
+        Culvert.Internal.awaitReply reply
+      throw (Culvert.Error.timeout .handshake).toIOError }
+  let probe := if oversized then {} else probe
+  try
+    transport.tcp.connect addr
+    let opened := Culvert.Internal.Session.openSession transport config ByteArray.empty none
+      (handshakeProbe := probe) (release := true)
+    if mode == "handshake-only-expire-before" then
+      expectError opened (· == .timeout .handshake)
+      check ((← transport.closes.get) == 1) "expected one transport close"
+      return
+    let session ← opened
+    let leftover ← session.released
+    check ((← transport.closes.get) == 0 && (← transport.shutdowns.get) == 0)
+      "the release closed or half-closed the transport"
+    let expected := if oversized then
+        ByteArray.mk ((Array.range 200000).map (fun i => (i % 251).toUInt8))
+      else "plain hello".toUTF8
+    if oversized then
+      check (leftover.size > 8192) s!"expected a full chunk left over, got {leftover.size} bytes"
+    check (leftover.size ≤ expected.size) "unexpected bytes after the handshake"
+    let rest ← readExactly transport.tcp.recv? (expected.size - leftover.size)
+    check (leftover ++ rest == expected) "plaintext after the handshake differed"
+    transport.tcp.send "plain reply".toUTF8
+    check ((← readExactly transport.tcp.recv? 3) == "bye".toUTF8)
+      "expected the server's farewell"
+  finally
+    transport.tcp.close
+
 /-- Credentials rejected before any I/O: empty, unparsable or encrypted parts, a key that
 does not match its certificate, of the same type or another, and a malformed intermediate.
 A valid one is accepted. -/
@@ -984,6 +1064,8 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
     clientAuth addr config caFile mode
   | "handshake-only" | "handshake-only-pinned" | "handshake-only-leftover"
   | "handshake-only-rejected" => handshakeOnly addr config caFile mode
+  | "handshake-only-expire-after" | "handshake-only-expire-before"
+  | "handshake-only-oversized" => releaseRace addr config mode
   | _ =>
     if mode == "ip" then
       invalidIdentities config
