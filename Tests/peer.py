@@ -43,6 +43,17 @@ def create_certs(directory):
     openssl(directory, "ca", "-batch", "-config", "ca.cnf", "-in", "server.csr",
             "-extfile", "server.ext", "-startdate", "20190101000000Z",
             "-enddate", "20200101000000Z", "-out", "expired.pem")
+    # A self-signed certificate with no usable name, like a device's lockdown certificate,
+    # for pinning. It is also saved as DER, and again self-signed with an expired period.
+    openssl(directory, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-days", "2", "-subj", "/CN=culvert test device",
+            "-keyout", "device.key", "-out", "device.pem")
+    openssl(directory, "x509", "-in", "device.pem", "-outform", "DER", "-out", "device.der")
+    openssl(directory, "req", "-new", "-key", "device.key", "-subj", "/CN=culvert test device",
+            "-out", "device.csr")
+    openssl(directory, "ca", "-batch", "-config", "ca.cnf", "-selfsign", "-keyfile",
+            "device.key", "-notext", "-in", "device.csr", "-startdate", "20190101000000Z",
+            "-enddate", "20200101000000Z", "-out", "device-expired.pem")
 
 
 def run_engine(engine, directory):
@@ -152,15 +163,16 @@ def serve(listener, ctx, mode, names):
         try:
             peer = ctx.wrap_socket(raw, server_side=True)
         except (ssl.SSLError, ConnectionResetError):
-            if mode in {"untrusted", "wrong-host", "expired", "upgrade-fail"}:
+            if mode in {"untrusted", "wrong-host", "expired", "upgrade-fail", "pinned-mismatch",
+                        "pinned-issued", "pinned-expired"}:
                 return
             raise
         with peer:
-            if mode == "ip":
+            if mode == "ip" or mode in PINNED:
                 assert names == [None], names
             else:
                 assert names == ["localhost"], names
-            if mode == "truncated":
+            if mode in {"truncated", "pinned-truncated"}:
                 os.close(peer.detach())
                 return
             if mode in {"abort", "abort-write", "shutdown-timeout"}:
@@ -207,8 +219,12 @@ def serve(listener, ctx, mode, names):
 
 def run_case(executable, directory, mode):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    cert = "expired.pem" if mode == "expired" else "server.pem"
-    context.load_cert_chain(directory / cert, directory / "server.key")
+    cert, key = {
+        "expired": ("expired.pem", "server.key"),
+        "pinned-issued": ("server.pem", "server.key"),
+        "pinned-expired": ("device-expired.pem", "device.key"),
+    }.get(mode, ("device.pem", "device.key") if mode in PINNED else ("server.pem", "server.key"))
+    context.load_cert_chain(directory / cert, directory / key)
     if mode == "tls12":
         context.maximum_version = ssl.TLSVersion.TLSv1_2
     names = []
@@ -238,7 +254,12 @@ CASES = [
     "cancel", "close-upgrade", "upgrade-close-first", "upgrade-expire-first", "upgrade-reset",
     "abort", "abort-write", "final-data", "shutdown-timeout",
     "shutdown-shared", "shutdown-shared-timeout",
+    "pinned", "pinned-der", "pinned-mismatch", "pinned-issued", "pinned-expired",
+    "pinned-truncated",
 ]
+
+# Cases whose client pins the server's certificate, so it sends no SNI.
+PINNED = {mode for mode in CASES if mode.startswith("pinned")}
 
 
 def main():

@@ -30,6 +30,12 @@ selects the system trust store. -/
 @[extern "culvert_create"]
 opaque create (identity : @& String) (isIp : Bool) (caFile : @& String) : IO Handle
 
+/-- Create a client session that accepts only a server certificate whose DER encoding
+equals `certificate`, given as one certificate in PEM or DER. It uses no trust store, name
+check or SNI. -/
+@[extern "culvert_create_pinned"]
+opaque createPinned (certificate : @& ByteArray) : IO Handle
+
 /-- Advance the client handshake. -/
 @[extern "culvert_handshake"]
 opaque handshake (session : @& Handle) : IO Result

@@ -23,6 +23,9 @@ enum tls_failure {
    culvert_dispose, which implements BaseIO Unit and returns lean_box(0) directly. */
 LEAN_EXPORT lean_obj_res culvert_create(b_lean_obj_arg identity, uint8_t is_ip,
                                           b_lean_obj_arg ca_file);
+/* A session that accepts only a server certificate whose DER encoding equals `certificate`,
+   a ByteArray holding one certificate in PEM or DER. */
+LEAN_EXPORT lean_obj_res culvert_create_pinned(b_lean_obj_arg certificate);
 LEAN_EXPORT lean_obj_res culvert_is_numeric_host(b_lean_obj_arg host);
 LEAN_EXPORT lean_obj_res culvert_handshake(b_lean_obj_arg handle);
 LEAN_EXPORT lean_obj_res culvert_read(b_lean_obj_arg handle);

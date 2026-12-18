@@ -165,6 +165,9 @@ def validateConfig (config : ClientConfig) : IO Unit := do
   | .verify peer trust =>
     validatePeer peer
     discard <| validateTrust trust
+  | .pinned certificate =>
+    if certificate.isEmpty then
+      throw (Error.invalidArgument "pinned certificate is empty").toIOError
 
 /-- Create a session that authenticates the server as `config` requires. Validates the
 configuration before invoking the native shim. -/
@@ -177,6 +180,7 @@ def create (config : ClientConfig) : IO Handle := do
       | .dns name => (name, false)
       | .ip address => (address, true)
     native .handshake (OpenSSL.create name ip ca)
+  | .pinned certificate => native .handshake (OpenSSL.createPinned certificate)
 
 /-- Advance the client handshake. -/
 def handshake (h : Handle) : IO Step := native .handshake (OpenSSL.handshake h) >>= decode

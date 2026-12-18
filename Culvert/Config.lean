@@ -25,7 +25,20 @@ inductive ServerAuth where
   /-- Verify the server's certificate chain against `trust`, and check that the certificate
   names `peer`. A DNS name is also sent via SNI. -/
   | verify (peer : PeerIdentity) (trust : TrustStore := .system)
-  deriving DecidableEq, Repr, Inhabited
+  /-- Accept only a server whose certificate is `certificate`, byte for byte, given as one
+  certificate in PEM or DER. The pin replaces chain verification, so the certificate may be
+  self-signed or have an untrusted issuer, but it must be within its validity period. No
+  name is checked or sent via SNI. A certificate the pinned one issued is rejected. -/
+  | pinned (certificate : ByteArray)
+  deriving DecidableEq, Inhabited
+
+/-- Shows a pinned certificate by its size, not its bytes. -/
+instance : Repr ServerAuth where
+  reprPrec auth prec := Repr.addAppParen (match auth with
+    | .verify peer trust =>
+      .text "Culvert.ServerAuth.verify " ++ reprArg peer ++ .text " " ++ reprArg trust
+    | .pinned certificate =>
+      .text s!"Culvert.ServerAuth.pinned <{certificate.size} bytes>") prec
 
 /-- TLS client settings other than server authentication: the deadlines.
 `Socket.connectHost` takes these and authenticates the hostname it resolves. Timeouts must

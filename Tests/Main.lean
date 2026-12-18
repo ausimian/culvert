@@ -41,22 +41,26 @@ private def withPeer (config : Culvert.ClientConfig) (peer : Culvert.PeerIdentit
     Culvert.ClientConfig :=
   match config.server with
   | .verify _ trust => { config with server := .verify peer trust }
+  | .pinned _ => config
 
 /-- `config` with its trust store replaced by `trust`. -/
 private def withTrust (config : Culvert.ClientConfig) (trust : Culvert.TrustStore) :
     Culvert.ClientConfig :=
   match config.server with
   | .verify peer _ => { config with server := .verify peer trust }
+  | .pinned _ => config
 
 /-- The trust store that `config` verifies the server against. -/
 private def trustOf (config : Culvert.ClientConfig) : Culvert.TrustStore :=
   match config.server with
   | .verify _ trust => trust
+  | .pinned _ => .system
 
 -- X509_V_ERR_* codes from OpenSSL's x509_vfy.h.
 private def certHasExpired := 10
 private def unableToGetIssuerCertLocally := 20
 private def hostnameMismatch := 62
+private def applicationVerification := 50
 
 /-- Whether an error is a certificate verification failure with the given code. -/
 private def verification (code : Nat) : Culvert.Error → Bool
@@ -560,6 +564,10 @@ private def samples : List Culvert.Error :=
 #guard decide ((default : Culvert.ClientConfig) = { server := default })
 #guard (Culvert.PeerIdentity.dns "a" != .ip "127.0.0.1")
 #guard (Culvert.TrustStore.system != .pemFile "ca.pem")
+#guard (Culvert.ServerAuth.pinned "a".toUTF8 != .pinned "b".toUTF8)
+-- A pinned certificate is shown by its size.
+#guard toString (repr (Culvert.ServerAuth.pinned (ByteArray.mk #[1, 2, 3]))) ==
+  "Culvert.ServerAuth.pinned <3 bytes>"
 
 -- connectHost authenticates its host, so it must not accept server authentication it would
 -- ignore, whether in place of the trust store or of the settings.
@@ -610,6 +618,13 @@ private def invalidIdentities (config : Culvert.ClientConfig) : Async Unit := do
     macosNumericPeers
   for peer in invalidPeers do
     expectError (Culvert.Internal.Engine.create (withPeer config peer)) (· matches .invalidArgument _)
+  let invalidPins : List ByteArray :=
+    [ByteArray.empty, "not a certificate".toUTF8, ByteArray.mk #[0x30, 0x03, 0x02, 0x01],
+     "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".toUTF8,
+     "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".toUTF8]
+  for pin in invalidPins do
+    expectError (Culvert.Internal.Engine.create { config with server := .pinned pin })
+      (· matches .invalidArgument _)
 
 /-- Pre-I/O config validation in `Socket.connect` and `Socket.connectHost`, plus
 `connectHost`'s address-loop error handling. None of the rejected calls may open a TCP
@@ -631,7 +646,8 @@ private def connectHostValidation (addr : Std.Net.SocketAddress) (port : UInt16)
      (withPeer config (.ip "invalid")),
      (withPeer config (.ip "01.2.3.4")),
      (withTrust config (.pemFile "")),
-     (withTrust config (.pemFile "ca\x00.pem"))]
+     (withTrust config (.pemFile "ca\x00.pem")),
+     { config with server := .pinned ByteArray.empty }]
   for bad in badConfigs do
     expectError (Culvert.Socket.connect addr bad) (· matches .invalidArgument _)
     expectError (Culvert.Socket.connect addr bad (some cancelled)) (· matches .invalidArgument _)
@@ -816,6 +832,33 @@ private def disposedEngine (config : Culvert.ClientConfig) : Async Unit := do
   expectError (Culvert.Internal.Engine.feed engine "x".toUTF8 0) (· == .closed)
   expectError (Culvert.Internal.Engine.drain engine) (· == .closed)
 
+/-- Connect with the server's certificate pinned. `Tests/peer.py` serves a self-signed
+certificate with no usable name, except in `pinned-issued`, where the pin is the CA that
+issued the server's certificate. -/
+private def pinned (addr : Std.Net.SocketAddress) (caFile : String) (mode : String) :
+    Async Unit := do
+  let directory := (System.FilePath.mk caFile).parent.getD "."
+  let pin ← IO.FS.readBinFile <| directory / match mode with
+    | "pinned-der" => "device.der"
+    | "pinned-mismatch" => "server.pem"
+    | "pinned-issued" => "ca.pem"
+    | "pinned-expired" => "device-expired.pem"
+    | _ => "device.pem"
+  let config : Culvert.ClientConfig := { server := .pinned pin }
+  match mode with
+  | "pinned-mismatch" | "pinned-issued" =>
+    expectError (Culvert.Socket.connect addr config) (verification applicationVerification)
+  | "pinned-expired" =>
+    expectError (Culvert.Socket.connect addr config) (verification certHasExpired)
+  | _ =>
+    let tls ← Culvert.Socket.connect addr config
+    try
+      -- The pin overrode a verification error, so a later failure must not report one.
+      if mode == "pinned-truncated" then expectError (tls.recv? 1) (· matches .truncated _)
+      else echo tls
+    finally
+      tls.close
+
 private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Unit := do
   let addr := Std.Net.SocketAddress.v4 ⟨Std.Net.IPv4Addr.ofParts 127 0 0 1, port⟩
   let config : Culvert.ClientConfig := { server := .verify (.dns "localhost") (.pemFile ⟨caFile⟩) }
@@ -844,6 +887,8 @@ private def runCase (mode : String) (port : UInt16) (caFile : String) : Async Un
       (verification hostnameMismatch)
   | "connect-validation" =>
     connectHostValidation addr port config
+  | "pinned" | "pinned-der" | "pinned-mismatch" | "pinned-issued" | "pinned-expired"
+  | "pinned-truncated" => pinned addr caFile mode
   | _ =>
     if mode == "ip" then
       invalidIdentities config
