@@ -110,7 +110,11 @@ private def buildShimO (oFile : System.FilePath) (source : Job System.FilePath)
   buildO oFile source weakArgs traceArgs (extraDepTrace := getLeanTrace)
 
 target culvertShim pkg : System.FilePath := do
-  buildShimO (pkg.buildDir / "native" / "culvert_shim.o") (← shimSource.fetch) #["-fPIC"]
+  -- Lake gives `buildO` targets no optimisation flags, so take them from the build type, as Lake
+  -- does for the C it generates from Lean: `-O3 -DNDEBUG` in the default `release`. Not for the
+  -- engine test, whose `assert`s must run.
+  buildShimO (pkg.buildDir / "native" / "culvert_shim.o") (← shimSource.fetch)
+    (pkg.buildType.leancArgs.push "-fPIC")
 
 private def opensslLinkFlags : IO (Array String) := do
   unless System.Platform.isLinux do
